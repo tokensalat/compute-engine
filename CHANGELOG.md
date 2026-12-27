@@ -79,6 +79,11 @@
 
 ### Performance
 
+- **A limit at infinity of a difference with an arctangent is found faster.** A
+  sum whose terms do not change is no longer compared term by term, and a growth
+  comparison that failed is not run again with the same nesting. The value does
+  not change: `Limit(2x(π/2 − arctan(3x)), x → ∞)` is `2/3`.
+
 - **A limit at infinity of a difference of square roots is found faster.**
   `simplify()` writes `√(x²)` as `|x|` in a sum, and the sum of the dominant
   terms `x + |x|` could not be ranked, so the search recursed through nested
