@@ -178,6 +178,12 @@
 
 ### Resolved Issues
 
+- **A residue whose Laurent expansion ends below `x^-1` is computed from a wider
+  expansion** (ce-1mj). `Residue((tan x - x) sin(x)^-2 x^-4, x, 0)` was `1/9` and
+  is now `11/45`; the sum `Residue((tan x - x) sin^-2 x x^-4 + 1/x, x, 0)` was
+  `10/9` and is now `56/45`. The coefficient at `x^-1` is read only when the
+  expansion reaches it.
+
 - **`Solve` finds the root of a power whose exponent is a fraction written as an
   expression again.** With `x^{-1/3} = 2` and `\frac{1}{x^{1/5}} = 2`, `Solve`
   gave no result since version 0.216.0 and now gives `1/8` and `1/32`. The same
