@@ -165,6 +165,11 @@
 
 ### Resolved Issues
 
+- **`solve` returns every complex root of `x^n = c` with its imaginary part.**
+  `simplify` dropped the imaginary part of an exact complex radical coefficient
+  such as `(√2 + i√2)·2^(3/4)`. With `x^4 = -8`, the solutions were not roots; with
+  `x^8 = 8` and `x^12 = -32`, a root was missing or wrong.
+
 - **A second derivative and a Jacobian matrix in an `if` that is decided after the
   call have the value of the decided `if`** (CE-4797). With
   `function g(x, y) { let f = z => z * x * y; if q > 0 { D(D(f(1), x), y) } else { 0 } }`,
