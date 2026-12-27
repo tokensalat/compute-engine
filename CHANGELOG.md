@@ -79,11 +79,35 @@
 
 ### Performance
 
+- **A limit at infinity of a difference of square roots is found faster.**
+  `simplify()` writes `√(x²)` as `|x|` in a sum, and the sum of the dominant
+  terms `x + |x|` could not be ranked, so the search recursed through nested
+  logarithms. `Limit(√(x² + x) − x, x → ∞)` took 0.76 s and takes 0.13 s;
+  `Limit(x − √(x² − 5), x → ∞)` took 0.53 s and takes 0.03 s; and
+  `Limit(√(4x² + x) − 2x, x → ∞)` took 0.44 s and takes 0.04 s. The values
+  do not change.
+
 - **`rest`, `take`, `drop`, `slice`, `reverse`, `cycle` and the other views of a
   `scan` take a time that is linear in its length.** It was quadratic:
   `sum(reverse(scan(1..1000, (a, x) => a + x, 0)))` took 1.7 s and takes 0.05 s.
 
 ### Resolved Issues
+
+- **`Solve` finds the root of a power whose exponent is a fraction written as an
+  expression again.** With `x^{-1/3} = 2` and `\frac{1}{x^{1/5}} = 2`, `Solve`
+  gave no result since version 0.216.0 and now gives `1/8` and `1/32`. The same
+  holds for an exponent that is a complex number written as an expression:
+  `x^{i} = 2` now gives `2^{-i}`. An exponent that is not a number, such as `a`
+  or `π` in `x^{1/a} = 2`, is unchanged.
+
+- **The limit at infinity of `arctan(x)^x` is `+oo` again.** A power whose base
+  is real with a positive limit, such as `arctan(x)` or `2 + tanh(x)`, now has a
+  limit when the exponent contains the variable.
+
+- **The limit at infinity of `x*(pi/2 - arctan(x))` is `1` again.** `arctan` has
+  no series about an infinite argument, so the difference with its end value was
+  left unevaluated. It is now read as `arctan(1/x)`, as are
+  `x^2*(pi/2 - arctan(x^2))` and the same forms at `-oo`.
 
 - **A map over a list of rows applies its function to a row that holds an error**
   (CE-4821). With `let l = [{a: numberFrom("bad"), b: 2}, {a: 1, b: 5}]`,

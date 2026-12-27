@@ -3535,11 +3535,19 @@ function limitPowerAtPosInf(
   }
 
   // General fᵍ → exp(g · ln f), provided the base is proved positive for
-  // large `x` (see `eventuallyPositive()`).
+  // large `x` (see `eventuallyPositive()`), or is real with a positive finite
+  // limit, which makes it positive for large `x`. The form of `arctan x` or
+  // `2 + tanh x` proves no sign, but its limit does.
+  const hasPositiveLimit = (): boolean => {
+    if (!isRealWherever(base, x)) return false;
+    const b = limitAtPosInf(base, x, ce, depth + 1);
+    return b !== undefined && isDefiniteValue(b) && constantSign(b) > 0;
+  };
   if (
     base.isNonNegative === true ||
     base.isPositive === true ||
-    eventuallyPositive(base, x, ce)
+    eventuallyPositive(base, x, ce) ||
+    hasPositiveLimit()
   ) {
     const g = expo.mul(ce.function('Ln', [base]));
     const inner = limitAtPosInf(g, x, ce, depth + 1);
@@ -3929,7 +3937,9 @@ function leadingOrder(
     // −1, and `x·0` to 0. A difference of logarithms is combined before
     // this rewrite (`combineCancellingPairs()`).
     if (dom.length > 1) {
-      const s = ce.function('Add', dom).simplify();
+      // `simplify()` writes `√(x²)` as `|x|`, which would leave `x + |x|` for
+      // the growth comparison to rank; for `x → +∞`, `|x|` is `x`.
+      const s = forPositiveVariable(ce.function('Add', dom).simplify(), x, ce);
       // Each dominant term is compared, not only the first: when
       // `dominantTerms()` cannot order the terms, it returns all of them,
       // and they need not have the same order.
@@ -5120,7 +5130,9 @@ function constantTermAtInfinity(
   ce.pushScope();
   try {
     ce.declare(u, 'real');
-    const f = e.subs({ [x]: ce.function('Divide', [ce.One, ce.symbol(u)]) });
+    const f = reflectArctanAtInfinity(e, x, ce).subs({
+      [x]: ce.function('Divide', [ce.One, ce.symbol(u)]),
+    });
     const L = laurentData(f, u, ce.Zero, ce, 3);
     if (!L || L.v < 0) return undefined;
     if (L.v > 0) return ce.Zero;
@@ -5131,6 +5143,35 @@ function constantTermAtInfinity(
   } finally {
     ce.popScope();
   }
+}
+
+/**
+ * `e` with each `arctan(v)`, where `v → ±∞` as `x → +∞`, replaced by
+ * `±π/2 − arctan(1/v)`. The two are equal when `v` is real with the sign of
+ * its limit. `arctan` has no series about an infinite argument, and `1/v`
+ * tends to 0, where it has one: `x·(π/2 − arctan x)` becomes
+ * `x·arctan(1/x)`, which tends to 1.
+ */
+function reflectArctanAtInfinity(
+  e: Expression,
+  x: string,
+  ce: ComputeEngine
+): Expression {
+  if (!isFunction(e) || !e.has(x)) return e;
+  // The variable of a binder is not the variable of the limit.
+  if (e.operator === 'Function' || e.operatorDefinition?.scoped) return e;
+  const ops = e.ops.map((op) => reflectArctanAtInfinity(op, x, ce));
+  const f = ops.every((op, i) => op === e.ops[i])
+    ? e
+    : ce.function(e.operator, ops);
+  if (f.operator !== 'Arctan' || ops.length !== 1) return f;
+  const v = o1(e);
+  if (!isRealWherever(v, x)) return f;
+  const l = limitAtPosInf(v, x, ce, 0);
+  if (l?.isInfinity !== true) return f;
+  if (l.isPositive !== true && l.isNegative !== true) return f;
+  const end = l.isPositive === true ? ce.Pi.div(2) : ce.Pi.div(-2);
+  return end.sub(ce.function('Arctan', [ce.One.div(o1(f))]));
 }
 
 /**
