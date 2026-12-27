@@ -98,6 +98,13 @@
 
 ### Resolved Issues
 
+- **A limit at infinity of a product with a factor that tends to 0 is no longer
+  wrong.** A negative power of a base that tends to 0 was ranked as bounded, and
+  a series product with a term that cancels in the computed window claimed more
+  terms than it had. `x(π/2 − arctan x)²` and `x·ln(1+2/x)²` gave `+∞` and are
+  `0`; `x²·tan(1/x)²` gave `+∞` and is `1`;
+  `x⁴(sin(1/x) − 1/x)·ln(1+2/x) − 1` gave `−1` and is `−4/3`.
+
 - **`Solve` finds the root of a power whose exponent is a fraction written as an
   expression again.** With `x^{-1/3} = 2` and `\frac{1}{x^{1/5}} = 2`, `Solve`
   gave no result since version 0.216.0 and now gives `1/8` and `1/32`. The same
