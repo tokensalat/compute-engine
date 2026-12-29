@@ -318,6 +318,7 @@
   is real with a positive limit, such as `arctan(x)` or `2 + tanh(x)`, now has a
   limit when the exponent contains the variable.
 
+- **`Solve` of a polynomial with repeated factors gives every root.** `7(x-1)^3(x-2)^3(x-3)^3(x-4)^3(x-5)^3(x-6)^3 = 0` gave `null`, and `(x-1)^40(x-2)^40 = 0` gave `null`. The roots are now those of the square-free part of the polynomial, each once.
 - **The derivative of `f(x)` has every term when a function literal in the body of
   `f` reads the parameter `x`.** With
   `function f(x) { sum(map(t => t*x^2, [1,2]))+x }`, `D(f(x), x)` was `1` and is now
