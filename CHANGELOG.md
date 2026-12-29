@@ -2,6 +2,15 @@
 
 ### Behavior Changes
 
+- **`simplify()` keeps the value of a power of a logarithm of a negative
+  number.** `e^{\ln(-8)/3}` simplified to `-2`, but its value is
+  `1 + 1.732i`, the principal value; the engine reads `(-8)^{1/3}` as the real
+  root. The rewrites `e^{b\ln a} -> a^b` and `c^{b\log_c a} -> a^b` now decline
+  when `a` is known negative and `b` a rational with an odd denominator greater
+  than 1. An even denominator, a base of unknown sign and a symbolic exponent
+  keep their rewrites. The Fungrim rule `fungrim:4d6416` declines a negative
+  base for the same reason.
+
 - **A set-builder reads the variables of its interval and of its condition.**
   With `let p = 3`, `Set(2 * k, Element(k, Interval(0, p)))` stayed as it is and
   is now `Set(0, 2, 4, 6)`. A set-builder that a function or a block returns has
