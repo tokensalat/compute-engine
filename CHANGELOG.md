@@ -245,7 +245,58 @@
   `D(sum(t*evaluate(i), (i, 1, 2)), t)` was `2i` (CE-5119, CE-5121, CE-5123,
   CE-5125, CE-5127, CE-5129, CE-5283).
 
+### Performance
+
+- **A limit at infinity of a difference of square roots is found faster.**
+  `simplify()` writes `√(x²)` as `|x|` in a sum, and the sum of the dominant
+  terms `x + |x|` could not be ranked, so the search recursed through nested
+  logarithms. `Limit(√(x² + x) − x, x → ∞)` took 0.76 s and takes 0.13 s;
+  `Limit(x − √(x² − 5), x → ∞)` took 0.53 s and takes 0.03 s; and
+  `Limit(√(4x² + x) − 2x, x → ∞)` took 0.44 s and takes 0.04 s. The values
+  do not change.
+
+- **A limit at infinity of a difference with an arctangent is found faster.** A
+  sum whose terms do not change is no longer compared term by term, and a growth
+  comparison that failed is not run again with the same nesting. The value does
+  not change: `Limit(2x(π/2 − arctan(3x)), x → ∞)` is `2/3`.
+
 ### Resolved Issues
+
+- **`solve` returns every complex root of `x^n = c` with its imaginary part.**
+  `simplify` dropped the imaginary part of an exact complex radical coefficient
+  such as `(√2 + i√2)·2^(3/4)`. With `x^4 = -8`, the solutions were not roots; with
+  `x^8 = 8` and `x^12 = -32`, a root was missing or wrong.
+
+- **A residue whose Laurent expansion ends below `x^-1` is computed from a wider
+  expansion** (ce-1mj). `Residue((tan x - x) sin(x)^-2 x^-4, x, 0)` was `1/9` and
+  is now `11/45`; the sum `Residue((tan x - x) sin^-2 x x^-4 + 1/x, x, 0)` was
+  `10/9` and is now `56/45`. The coefficient at `x^-1` is read only when the
+  expansion reaches it.
+
+- **`Solve` finds the root of a power whose exponent is a fraction written as an
+  expression again.** With `x^{-1/3} = 2` and `\frac{1}{x^{1/5}} = 2`, `Solve`
+  gave no result since version 0.216.0 and now gives `1/8` and `1/32`. The same
+  holds for an exponent that is a complex number written as an expression:
+  `x^{i} = 2` now gives `2^{-i}`. An exponent that is not a number, such as `a`
+  or `π` in `x^{1/a} = 2`, is unchanged.
+
+- **A limit at infinity of a product with a factor that tends to 0 is no longer
+  wrong.** A negative power of a base that tends to 0 was ranked as bounded, and
+  a series product with a term that cancels in the computed window claimed more
+  terms than it had. `x(π/2 − arctan x)²` and `x·ln(1+2/x)²` gave `+∞` and are
+  `0`; `x²·tan(1/x)²` gave `+∞` and is `1`;
+  `x⁴(sin(1/x) − 1/x)·ln(1+2/x) − 1` gave `−1` and is `−4/3`. Some limits where
+  such a base has no series in `1/x`, as `x(π/2 − arctan(ln x))²`, are now left
+  unevaluated: they rested on the same guess that gave the wrong values.
+
+- **The limit at infinity of `x*(pi/2 - arctan(x))` is `1` again.** `arctan` has
+  no series about an infinite argument, so the difference with its end value was
+  left unevaluated. It is now read as `arctan(1/x)`, as are
+  `x^2*(pi/2 - arctan(x^2))` and the same forms at `-oo`.
+
+- **The limit at infinity of `arctan(x)^x` is `+oo` again.** A power whose base
+  is real with a positive limit, such as `arctan(x)` or `2 + tanh(x)`, now has a
+  limit when the exponent contains the variable.
 
 - **The derivative of `f(x)` has every term when a function literal in the body of
   `f` reads the parameter `x`.** With
@@ -1036,11 +1087,6 @@
   `sum(reverse(scan(1..1000, (a, x) => a + x, 0)))` took 1.7 s and takes 0.05 s.
 
 ### Resolved Issues
-
-- **`solve` returns every complex root of `x^n = c` with its imaginary part.**
-  `simplify` dropped the imaginary part of an exact complex radical coefficient
-  such as `(√2 + i√2)·2^(3/4)`. With `x^4 = -8`, the solutions were not roots; with
-  `x^8 = 8` and `x^12 = -32`, a root was missing or wrong.
 
 - **An integral with equal bounds in one limit and a list bound in another one
   gives one zero for each element of the list.** `Integrate` of `1` with

@@ -306,6 +306,27 @@ change behavior need only their relevant checks.
   the staging queue, the box lock, the worker limits) are not tools: follow
   them as written.
 
+## Releasing a build for Sumeral
+
+Sumeral (`~/projects/sumeral`) installs our fork from a GitHub release tarball,
+not from npm. Do not use `npm run release` for it: that is the upstream release.
+Commit, push and publish only when the user asks.
+
+1. Merge the fix, with its test, into `our-main`, and run the completion checks
+   of [BUILD.md](BUILD.md).
+2. From `our-main`, create `sumeral/<upstream version>-<N>`, where `N` is one
+   more than the last `v*-sumeral.*` tag.
+3. Set the version to `<upstream version>-sumeral.<N>` in `package.json` and
+   `package-lock.json`, and commit as `<version>: <what changed>`.
+4. Tag the commit `v<version>` and push the branch and the tag to `origin`.
+5. Run `npm pack` (its `prepack` does the production build).
+6. Run `gh release create v<version> <tarball> --prerelease -R tokensalat/compute-engine`
+   with a short note on what the build holds. Keep `-R`: without it `gh` can
+   pick the upstream repository.
+7. In Sumeral, on a branch with a pull request: put the asset URL in
+   `package.json`, run `npm install`, update `VERSION` and `FORK` in
+   `test/upgrade.test.ts`, and add a `CHANGELOG.md` entry.
+
 ## Delegated work
 
 Follow
