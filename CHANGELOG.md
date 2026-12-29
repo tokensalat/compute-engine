@@ -262,6 +262,12 @@
 
 ### Resolved Issues
 
+- **A stack overflow no longer leaves the engine in a root construction.** After
+  a `simplify()` overflowed the stack, every later boxing treated itself as nested
+  and never cleaned up its units, so solving `x + 1 = foo(1)` gave `-1 + foo(1)`
+  instead of no roots. The cleanup of a root construction now resets its state before
+  it calls anything, so the engine is left clean at any stack depth (ce-cix).
+
 - **`simplify` of an odd root of a negative radicand with no visible sign no longer
   loops or throws.** `Multiply(-1/2 + sqrt(3)/2 i, Negate(Power(Negate(Sin(10pi/9)), 1/3)))`
   now simplifies and keeps its value. `Root(sin 4, 3)` stays as written; `Root(-2, 3)`
