@@ -14,7 +14,9 @@
 - **`solve` of an equation that is true for every `x` gives `null`.** With
   `a := 0` assigned, `a(x - 1)^2 = 0` gave `[1]` and `a(x - 1) = 0` gave `[]`;
   both now give `null`, since every `x` is a solution. An equation that is false
-  for every `x` still gives `[]`.
+  for every `x` still gives `[]`. A leading coefficient whose value is 0 no
+  longer gives a wrong result: with `a := 0`, `ax^2 + x - 2 = 0` gave `[]` and
+  now gives `[2]`.
 
 ### Performance
 
