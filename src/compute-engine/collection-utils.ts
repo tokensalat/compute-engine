@@ -1,5 +1,9 @@
 import { factsOf } from '../common/type/facts.js';
-import { isLibraryOperator, libraryFn } from './library-shadowing.js';
+import {
+  isLibraryOperator,
+  libraryFn,
+  libraryFunction,
+} from './library-shadowing.js';
 import {
   isAssignedParameter,
   isOpenIterationVariable,
@@ -11,6 +15,7 @@ import {
   broadcastShapedResultType,
   cellTypeMayCarryDimensions,
   collectionElementType,
+  functionResult,
   typeElementCount,
   resolveTypeForCompilation as resolveType,
   resolveTypeAlias,
@@ -41,6 +46,11 @@ import {
 } from '../common/type/subtype.js';
 import { declarationOf } from '../common/type/reference.js';
 import { parseType } from '../common/type/parse.js';
+import { mapsElementsOf } from './boxed-expression/maps-elements.js';
+import {
+  awaitsPossibleList,
+  readsPossibleList,
+} from './boxed-expression/tensor-view.js';
 import { reduceType, typesOverlap } from '../common/type/reduce.js';
 import {
   BARE_SET_STRUCTURAL_TYPE,
@@ -81,9 +91,14 @@ import {
 import {
   incompleteWalkCount,
   skippedPrefixWalkCount,
+  takeBackIncompleteWalks,
   withPrefixWalks,
 } from './boxed-expression/incomplete-walks.js';
-import { isTransitivelyPure } from './boxed-expression/transitive-purity.js';
+import {
+  isTransitivelyPure,
+  writesNoVariable,
+} from './boxed-expression/transitive-purity.js';
+import { elementMemoCanKeep } from './boxed-expression/collection-element-memo.js';
 import {
   appliesAsyncOnlyOperator,
   emptinessAppliesAsyncOnlyOperator,
@@ -114,6 +129,11 @@ import {
   sym,
   hasInferredType as hasInferredNameType,
 } from './boxed-expression/type-guards.js';
+import {
+  hasLazyViewRecord,
+  lazyViewActivationOf,
+  shareLazyViewRecord,
+} from './boxed-expression/lazy-view-context.js';
 import { restrictionParts } from './boxed-expression/conditional-value.js';
 import {
   holdsIndexReadTuple,
@@ -619,17 +639,22 @@ export function impureComprehensionElementsAt(
 
 /**
  * The elements of `xs`, listed by one walk, or `undefined` when the walk
- * passes `engine.maxCollectionSize` elements, stops at the iteration limit,
- * or misses elements (`incomplete-walks.ts`).
+ * passes `cap` elements (`engine.maxCollectionSize` by default), stops at the
+ * iteration limit, or misses elements (`incomplete-walks.ts`). With `prefix`,
+ * at least 1, the walk ends after `prefix` elements.
  */
-export function listedByOneWalk(xs: Expression): Expression[] | undefined {
-  const cap = xs.engine.maxCollectionSize;
+export function listedByOneWalk(
+  xs: Expression,
+  prefix = Infinity,
+  cap = xs.engine.maxCollectionSize
+): Expression[] | undefined {
   const before = incompleteWalkCount();
   const elements: Expression[] = [];
   try {
     for (const x of xs.each()) {
       if (elements.length >= cap) return undefined;
       elements.push(x);
+      if (elements.length >= prefix) break;
     }
   } catch (e) {
     if (
@@ -1079,6 +1104,129 @@ export function impureCountIsReadByWalk(xs: Expression): boolean {
   return (
     countIsReadByWalk(xs) && !isTransitivelyPure(xs) && !walksAsynchronously(xs)
   );
+}
+
+/**
+ * The operand `xs` of an operator that reads the count (or the emptiness) of
+ * a finite indexed collection and also its elements, as a `List` made by one
+ * walk when each of these reads would apply a callback that is not pure
+ * ({@link impureCountIsReadByWalk}): a second walk could give elements that
+ * the first one refused. Otherwise `xs` itself.
+ *
+ * With `prefix`, only the first `prefix` elements are read, for an operator
+ * that needs no element after them: a list with fewer elements holds the whole
+ * collection.
+ *
+ * The answer is `undefined`, and the operator stays unevaluated, when the walk
+ * does not give every element: the predicate of a `Filter` is not decided for
+ * one of them, or there are more than {@link effectWalkLimit} elements.
+ */
+export function operandOfOneWalk(
+  xs: Expression,
+  prefix = Infinity
+): Expression | undefined {
+  if (
+    !impureCountIsReadByWalk(xs) ||
+    xs.isIndexedCollection !== true ||
+    !isWalkableFiniteCollection(xs)
+  )
+    return xs;
+  const elements = listedByOneWalk(xs, prefix, effectWalkLimit(xs.engine));
+  return elements && xs.engine.function('List', elements);
+}
+
+/** True when `xs` is a `Filter` whose source is a list, set or range literal. */
+function isFilterOfLiteral(xs: Expression): boolean {
+  if (!isFunction(xs, 'Filter')) return false;
+  const source = xs.op1;
+  return (
+    isFunction(source, 'List') ||
+    isFunction(source, 'Set') ||
+    isFunction(source, 'Range')
+  );
+}
+
+/**
+ * The collection `xs` in which a membership test (`Contains`, `Element`)
+ * searches `value`: the `List` of its elements (the `Set`, when `xs` is not
+ * indexed), read by one walk, when `xs` is a finite list or set whose walk
+ * applies a callback that is not pure
+ * ({@link impureCountIsReadByWalk}), and `xs` itself otherwise. The `contains`
+ * handler of `Filter` applies the predicate to the searched value only, so a
+ * predicate that counts its calls could refuse an element of the collection.
+ *
+ * When the walk stops early (more than {@link effectWalkLimit} elements), an
+ * element that it gave still decides that `value` is a member. The same holds
+ * when the walk missed an element, if `xs` is a `Filter` of a literal
+ * collection. In another view the missed element can change the others:
+ * `take(filter([x, 1], p), 1)` does not have the element 1 when `p(x)` is true.
+ * In every other case the answer is `undefined`: the membership is not decided,
+ * and the predicate is not applied again.
+ */
+export function membershipSource(
+  xs: Expression,
+  value: Expression
+): Expression | undefined {
+  if (
+    !impureCountIsReadByWalk(xs) ||
+    !(xs.isIndexedCollection || xs.type.matches('set<any>')) ||
+    !isWalkableFiniteCollection(xs)
+  )
+    return xs;
+  const limit = effectWalkLimit(xs.engine);
+  const walks = incompleteWalkCount();
+  const elements: Expression[] = [];
+  let isComplete = true;
+  try {
+    for (const x of xs.each()) {
+      // The predicate accepted this element too, so it can be the one searched.
+      elements.push(x);
+      if (elements.length > limit) {
+        isComplete = false;
+        break;
+      }
+    }
+  } catch (e) {
+    if (
+      !(e instanceof CancellationError) ||
+      e.cause !== 'iteration-limit-exceeded'
+    )
+      throw e;
+    isComplete = false;
+  }
+  const listed = xs.engine.function(
+    xs.isIndexedCollection ? 'List' : 'Set',
+    elements
+  );
+  const missed = incompleteWalkCount() !== walks;
+  if (isComplete && !missed) {
+    // A range compares numbers, so it does not decide the membership of a symbol
+    // with no value. A `List` compares the written forms, and would answer no. The
+    // source of the filters is asked: this does not apply their predicates.
+    if (value.unknowns.length === 0 || listed.contains(value) === true)
+      return listed;
+    let source = xs;
+    while (isFunction(source, 'Filter')) source = source.op1;
+    const isUndecided =
+      source !== xs && source.isPure && source.contains(value) === undefined;
+    return isUndecided ? undefined : listed;
+  }
+  if (missed && !isFilterOfLiteral(xs)) return undefined;
+  if (listed.contains(value) !== true) return undefined;
+  // The elements that the walk missed do not change the answer.
+  takeBackIncompleteWalks(walks);
+  return listed;
+}
+
+/**
+ * The most elements that one walk lists of a collection whose count is not
+ * read because it applies a callback that is not pure. The count of a `Filter`
+ * is known up to `iterationLimit` elements, so the limit is that one when it is
+ * larger than `maxCollectionSize`: an operator that reads the count of a pure
+ * collection has an answer up to there.
+ */
+export function effectWalkLimit(ce: ComputeEngine): number {
+  return Math.max(ce.maxCollectionSize, ce.iterationLimit);
 }
 
 /**
@@ -1551,7 +1699,7 @@ export function viewCanListSource(expr: Expression): boolean {
  * For the materialization of a view that reads its source by a position
  * computed from the count of the source (`ViewFacts.reads`:
  * `Reverse`, `Most`, `RotateLeft`, `RotateRight`, `Insert`, `DeleteAt`,
- * `ReplaceAt`), over a finite indexed source with no count: the same view
+ * `ReplaceAt`, `Cycle`), over a finite indexed source with no count: the same view
  * over the LIST of the elements of the source, listed once by
  * `listFiniteUncountedCollection()`. So
  * `Reverse(FlatMap([1, 2, 3], x ↦ [x, x]))` materializes as
@@ -1569,7 +1717,15 @@ export function viewOverListedSource(
 ): Expression | null | undefined {
   if (!viewCanListSource(expr) || !isFunction(expr)) return undefined;
   const listed = isReadByOneWalk(expr.op1)
-    ? listedByOneWalk(expr.op1)
+    ? listedByOneWalk(
+        expr.op1,
+        Infinity,
+        // The view over a source with an effect that is not listed would walk
+        // it again.
+        impureCountIsReadByWalk(expr.op1)
+          ? effectWalkLimit(expr.engine)
+          : undefined
+      )
     : listFiniteUncountedCollection(expr.op1);
   if (listed === undefined) return null;
   const ce = expr.engine;
@@ -1663,139 +1819,52 @@ function valueOfDrawingSource(source: Expression): Expression | undefined {
 }
 
 /**
- * True when `xs`'s elements can actually be ENUMERATED — so that a walk of it
- * that yields nothing means the collection is EMPTY, rather than that there
- * was nothing to walk.
+ * True when the source is available to walk. An empty list and an
+ * unassigned symbol both yield nothing through `each()`. Until xs has
+ * a value, `Filter(xs, p)` must stay symbolic even if xs is declared a list.
  *
- * `each()` answers with an empty sequence for a source it cannot see into: a
- * symbol with no value (`ce.declare('xs', 'list<integer>')` and no assignment,
- * or an undeclared symbol), and an application of an unknown operator
- * (`f(x)`). Neither has collection handlers, and neither is distinguishable
- * from an empty collection by the walk alone. Concluding from that walk is how
- * `Filter(xs, p)` used to answer `[]`, `Any(xs, p)` `False`, `All(xs, p)`
- * `True`, `Find(xs, p)` `Nothing` and `IndexWhere(xs, p)` `0` for such a
- * source — answers a later `xs := [1, 5]` contradicts, and which the rest of
- * the library (`Length`, `Total`, `Sort`, `Map`, `CountIf`, …) has always
- * declined to give by staying inert.
+ * Read `isEnumerableCollection` through the chain of views. Asking for
+ * emptiness or a count can re-enter this check at every level of a
+ * nested Filter and turn a linear walk into exponential work.
  *
- * An EAGER collection operator (`Characters(s)`, `Divisors(n)`, `Eigenvalues`,
- * … — 73 of them, against 47 with collection handlers) has no collection
- * handlers either until it is evaluated, and is the one case
- * `isEnumerableCollection` reports `undefined` for. The evaluated form is
- * consulted for exactly that case — off the hot path, since a source that is
- * already a collection answers on the first test.
+ * Lazy handlers can receive unevaluated sources. If the structural check
+ * is inconclusive, evaluate the source to see whether it produces a
+ * collection. A subsequent walk can evaluate it again, so this fallback
+ * can repeat effects. Nested views over an eager source that remains
+ * symbolic can also repeat the check at each level.
  *
- * **On the discarded evaluation** (measured 2026-08-09, don't re-litigate):
- * the fallback fires only for a source that is not already a collection, and
- * only at the LEAF of a chain — an inner `Filter`/`Map`/`Take` answers `true`
- * on the first test. Measured at nesting depth 6 over `Characters(400)`: 12
- * calls, 2 fallbacks; it does not compound with depth. The evaluated form is
- * also what the subsequent walk materializes, and the lazy-collection evaluate
- * memo keeps that second pass cheap. One case compounds: a chain of views over
- * an eager source that stays unevaluated (`Reverse(Reverse(Sort([3, x, 1])))`)
- * is evaluated again at each level, because each level decides its source by
- * an evaluation. The number of evaluations of the source grows with the
- * square of the depth (measured 2026-11-29 with an eager operator that
- * declines: 12 calls at depth 2, 49 at depth 4, 207 at depth 8, about 7 ms).
- * This path declines, and a source that evaluates to elements answers at the
- * first level.
- *
- * **Why the dedicated facet, and not the emptiness ones.**
- * `isEmptyCollection`/`count` are HONEST about a valueless leaf (both
- * `undefined`), and so is a wrapper over one (`Take(xs, 2)`, `Reverse(xs)`),
- * where `isCollection` answers `true`. But reading them from here is
- * **exponential**: `Filter.isEmpty` would call this, which reads the source's
- * `isEmptyCollection`, which is the inner `Filter.isEmpty`, which calls this
- * again — measured at exactly 2^(d+1) − 2 calls (6/14/30/62/126/254 at depths
- * 2–7), the double-read shape-query class. `isEnumerableCollection` is the
- * O(1) propagating facet that answers instead: a wrapper reads only its
- * source's enumerability (never its own emptiness), so a depth-d chain costs
- * d calls.
- *
- * **On evaluating an IMPURE source.** The fallback evaluates `xs` and throws
- * the result away, so an eager IMPURE producer (`RandomShuffle`) runs one
- * extra time. That is a pre-existing property of these paths rather than
- * something this predicate introduced: counting handler invocations for a
- * 5-element source, `Map(f, RandomShuffle(xs))` — which never reaches this
- * function — evaluates the shuffle **8** times, `Filter(RandomShuffle(xs), p)`
- * 5 (of which this contributes 1), `Any(…)` 2. The results stay correct (a
- * filtered shuffle is still a filtered shuffle); what is not reproducible is
- * the number of draws consumed. Tracked in `ROADMAP.md` as its own defect —
- * fixing it here alone would not make the path reproducible.
- *
- * **Asymmetry with {@link isBroadcastableCollection}** — deliberate. That
- * predicate has no such fallback because it answers a different question at a
- * different place: it is consulted on operands that have ALREADY been
- * evaluated (the broadcast gates run post-evaluation), and it fails CLOSED —
- * a `false` means "do not broadcast", which leaves the expression symbolic.
- * This one is consulted inside LAZY collection handlers, where the source may
- * still be raw, and a wrong answer produces a definite wrong VALUE. Accuracy
- * is worth an evaluation here and is not needed there.
+ * {@link isBroadcastableCollection} runs after evaluation and needs no
+ * fallback.
  */
 export function isEnumerableSource(xs: Expression): boolean {
-  // The facet answers structurally for everything that can be decided without
-  // evaluating: a leaf collection (`true`), a symbolic-bounds `Range` or a
-  // valueless symbol (`false`), and a wrapper over either (propagated).
   const enumerable = xs.isEnumerableCollection;
   if (enumerable !== undefined) return enumerable;
 
-  // Undecidable structurally: an EAGER collection operator has no collection
-  // handlers until it is evaluated, and its declared result type is the same
-  // whether or not the elements are reachable — `Characters("abc")` and
-  // `Characters(s)` for a valueless `s` are both `list<string>` with no
-  // handlers.
-  //
-  // This evaluation does NOT enable the subsequent walk: `each()` materializes
-  // such a source by itself, so dropping this branch still gives
-  // `Filter(Characters("aab"), p)` the right answer. What it buys is
-  // ATTRIBUTION — `each()` yields nothing for `Characters(s)` and three
-  // elements for `Characters("abc")`, and never says which case it was in.
-  // Without it, `Filter(Characters(s), p)` answers `[]` and
-  // `Any(Divisors(n), p)` `False` (probed 2026-08-10), the very bug class this
-  // predicate exists to prevent.
-  //
-  // It is the only branch that pays for an evaluation — see the note above on
-  // its measured cost, and on the impure source it duplicates a draw for
-  // (`each()` is about to evaluate the same expression again; computing the
-  // evaluated form once and threading it through is the ROADMAP follow-up).
+  // The declared result type alone cannot distinguish Characters("abc")
+  // from Characters(s) when s has no value.
   const value = xs.evaluate();
   if (value.isCollection !== true) return false;
   if (!isFunction(value)) return true;
   const enumerableValue = value.isEnumerableCollection;
   if (enumerableValue !== undefined) return enumerableValue;
 
-  // The value is a lazy view whose enumerability is still `undefined`: the
-  // view propagates that state from a source that is an eager operator. The
-  // source can be one that does not evaluate to a collection: `Sort([3, x,
-  // 1])` cannot order `x` and stays unevaluated, so `Reverse(Sort([3, x, 1]))`
-  // walks no element, and `Any` over it gave `False`. A view can also hold
-  // its source unevaluated (`Map` does), so each such operand is decided the
-  // same way, by its own evaluation, and not by its form.
+  // A lazy view can still wrap an unresolved source. For example,
+  // Reverse(Sort([3, x, 1])) has no elements to read until x can be
+  // ordered. Check any operands whose enumerability is still unknown.
   return value.ops.every(
     (op) => op.isEnumerableCollection !== undefined || isEnumerableSource(op)
   );
 }
 
 /**
- * Resolve an eager producer's operand for a `canEnumerate` handler, WITHOUT
- * evaluating — the tri-state at the heart of the adoption recipe
- * (`docs/COLLECTIONS-MODEL.md`):
+ * Inspect an eager producer's operand for `canEnumerate` without
+ * evaluating it. Return a literal or the literal value of a symbol.
+ * An explicit `Nothing` counts as a literal.
  *
- * - an `Expression`: the operand's cheaply-readable ground form — a literal,
- *   or a symbol's assigned value (a symbol dereference is a scope lookup,
- *   not an evaluation).
- * - `null`: definitively unavailable NOW — a missing operand, or a valueless
- *   (or undeclared) symbol: evaluation would receive the bare symbol and
- *   decline. This is the state that maps to `canEnumerate: false`.
- * - `undefined`: undecidable without evaluating — an unevaluated compound
- *   (`Divisors(n + 1)`, `f(x)`) or a symbol whose assigned value is one.
- *   Evaluation may still produce a value, so a `canEnumerate` handler MUST
- *   answer `undefined` here, never `false`.
- *
- * The asymmetry with the evaluate handler's own guard is deliberate: that
- * guard sees the EVALUATED operand, where a still-compound value is a
- * definitive decline; this helper sees the CANONICAL operand, where it is
- * merely not-yet-known.
+ * Return `null` for a missing operand or a symbol with no value, so the
+ * producer can answer false. Return `undefined` for a compound expression,
+ * including one held by a symbol. Evaluation may yet produce a usable
+ * value, so the handler must leave that case undecided.
  */
 export function groundEnumerationOperand(
   op: Expression | undefined
@@ -1835,7 +1904,7 @@ export function canEnumerateOperand(
  * provable declines only. Their evaluate handlers require a finite, walkable
  * source — so a source that is definitively unwalkable or infinite decides
  * `false` — but success ALSO depends on work that is not cheaply decidable
- * (`sortedIndices`, the element walk), so per the `canEnumerate` contract
+ * (`sortedIndicesWalk`, the element walk), so per the `canEnumerate` contract
  * this never answers `true`; the `undefined` tier resolves by evaluating,
  * exactly as before adoption.
  */
@@ -2176,6 +2245,11 @@ export function isKnownFinitenessBroadcast(x: Expression): boolean {
  * place (the two exclusions {@link isBroadcastableCollection} applies), so
  * splicing them whole is their correct treatment, with a value or without.
  *
+ * An operand that reads a symbol with no value whose declared type admits a number
+ * and a list (`awaitsPossibleList()`) also holds the operation: with `x: any`,
+ * `[x + 5, x + 6]` is the value of `x + [5, 6]` only when `x` is a number. This
+ * applies to a tuple too: `x * (5, 6)` is a list of points when `x` is a list.
+ *
  * The veto requires an actual participant — with no collection to broadcast
  * over there is no splice to prevent, and an ordinary symbolic product such as
  * `2·s` must keep folding. That test runs first, so a scalar application pays
@@ -2187,7 +2261,9 @@ export function hasUnresolvedCollectionOperand(
 ): boolean {
   if (!ops.some((x, i) => isParticipant(x, i))) return false;
   return ops.some(
-    (x, i) => !isParticipant(x, i) && isUnresolvedCollectionOperand(x)
+    (x, i) =>
+      !isParticipant(x, i) &&
+      (isUnresolvedCollectionOperand(x) || awaitsPossibleList(x))
   );
 }
 
@@ -2271,6 +2347,20 @@ export function mayHoldAPointLater(
   return isSubtype('tuple', t) || typeCouldBeNumericTuple(t);
 }
 
+/** Whether `x`, or an operand that it maps over, is an element-wise application to
+ * a list and to another operand that can be a list once it has a value:
+ * `x * [5, 6]` with `x: any`, and `Round(x * [5, 6])`. It is not when no other
+ * operand can be a list: `[1, 2] * length(p)`, or `2p` with a list at `p`. */
+function pairsListWithPossibleList(x: Expression): boolean {
+  if (!isFunction(x) || !isListValued(x)) return false;
+  const mapped = x.ops.filter((_, i) => mapsElementsOf(x, i));
+  const others = mapped.filter((op) => !isListValued(op));
+  return (
+    (others.length < mapped.length && others.some(readsPossibleList)) ||
+    mapped.some(pairsListWithPossibleList)
+  );
+}
+
 /**
  * The shape half of {@link isUnresolvedCollectionOperand}, applied to ONE
  * expression with no symbol-value hop: collection-shaped, carrying no
@@ -2285,6 +2375,11 @@ export function mayHoldAPointLater(
  * — which is a collection, so it satisfies `isValuelessCollectionTyped` —
  * would be vetoed, and `[1, 2, 3] · r` would stop scaling the list by the
  * tuple component-wise the way it does for a tuple that has a value.
+ *
+ * An element-wise application to a list has the shape of a list whatever its type
+ * is (`isListValued()`): with `x: any`, `x * [5, 6]` stays as written until `x` has
+ * a value, and `x * [5, 6] + [1, 1]` must wait too, not add the whole product to
+ * each 1 (`pairsListWithPossibleList()`).
  */
 function isUnresolvedCollectionShape(x: Expression): boolean {
   if (isTuple(x) || isTextAtom(x)) return false;
@@ -2297,7 +2392,8 @@ function isUnresolvedCollectionShape(x: Expression): boolean {
   if (x.isCollection) return false;
   return (
     mayHoldAnIndexedCollection(resolved) ||
-    (!hasInferredType(x) && declaredUnionMayHoldACollection(resolved))
+    (!hasInferredType(x) && declaredUnionMayHoldACollection(resolved)) ||
+    pairsListWithPossibleList(x)
   );
 }
 
@@ -3184,7 +3280,7 @@ export function typeCouldBeNestedNumericTupleCollection(
 }
 
 /**
- * True when `expr`'s TYPE is a matrix/vector/list-style collection (a `list`,
+ * True when `type` is a matrix/vector/list-style collection (a `list`,
  * `collection`, or `indexed_collection` kind) — i.e. the kind of collection
  * that participates in linear-algebra arithmetic (`Add`/`Multiply`). Numeric
  * tuples (points/vectors typed `tuple<…>`) are deliberately EXCLUDED: they are
@@ -3194,16 +3290,6 @@ export function typeCouldBeNestedNumericTupleCollection(
  * declared-matrix (or -vector, -list) operand carries the collection type
  * instead of collapsing to a numeric type. Type-based, so it covers literal
  * collections AND symbols declared with a collection type (e.g. `X: matrix`).
- */
-export function isLinearAlgebraCollection(expr: Expression): boolean {
-  return typeIsLinearAlgebraCollection(expr.type.type);
-}
-
-/**
- * The type-level test behind `isLinearAlgebraCollection`, for a caller that
- * holds a TYPE rather than an expression — the invisible-operator gate reads
- * an operand's type with its absence marker stripped (`missing | list<…>`
- * scales as `list<…>` does).
  */
 export function typeIsLinearAlgebraCollection(type: Readonly<Type>): boolean {
   // See `typeCouldBeNumericCollection` on why a transparent alias is unfolded
@@ -3225,35 +3311,6 @@ export function typeIsLinearAlgebraCollection(type: Readonly<Type>): boolean {
       t.kind === 'collection' ||
       t.kind === 'indexed_collection')
   );
-}
-
-/**
- * True when `expr`'s TYPE is a **fixed-shape (dimensioned)** list — a
- * `vector<n>`, `matrix`, or higher-rank tensor: a `list`-kind type carrying
- * `dimensions`. These are the un-evaluated linear-algebra intermediates (e.g.
- * `10^4·[1,2,3]` typed `vector<3>`) that broadcast to a `List` at evaluation,
- * but whose static type is not a plain dimensionless `list<E>` — so they are
- * NOT caught by `isBroadcastCollectionType` (which excludes fixed shapes) and
- * need their own trigger in the broadcast-typing arm.
- *
- * Deliberately NARROWER than `isLinearAlgebraCollection`: it does NOT match the
- * generic `collection`/`indexed_collection` kinds (nor a bare `list`). A
- * generic `collection<E>` operand may be a non-indexed `set` at runtime, which
- * the evaluator's broadcast paths (all `isFiniteIndexedCollection`-gated) never
- * broadcast — so admitting it here would type a `list<E>` the value path never
- * produces.
- */
-export function isFixedShapeCollection(expr: Expression): boolean {
-  // A transparent alias of a fixed shape IS that shape (see
-  // `typeCouldBeNumericCollection`): a symbol declared with an alias of
-  // `vector<2>` broadcasts exactly like one declared `vector<2>`, so the
-  // trigger must see the shape, not the reference node.
-  //
-  // A tensor of unknown rank (`tensor<U>`, whose `dimensions` is `null`)
-  // has no fixed shape: it broadcasts like an abstract collection, through
-  // `isBroadcastCollectionType`, and never reaches a tensor handler.
-  const t = resolveTypeAlias(expr.type.type);
-  return typeof t !== 'string' && t.kind === 'list' && !!t.dimensions;
 }
 
 /**
@@ -4641,60 +4698,20 @@ export function isTopTypedBlockLocal(expr: Expression): boolean {
 }
 
 /**
- * True when `expr`'s collection-ness is **not statically visible**, so an
- * element-wise numeric operator (`Add`/`Multiply`) over it must produce a
- * `broadcastable<T>` result — the operand might broadcast at runtime (a
- * list-returning call) or stay scalar. The three triggering shapes are:
+ * Can this operand turn out to be a collection at run time even though
+ * its type does not explicitly say so? Element-wise arithmetic needs to
+ * allow for broadcasting through nested calls such as `2 h(x) - 1`.
  *
- * - an **application** (function expression) with a top type
- *   (`unknown`/`any`/`value`) — a call whose collection-ness is entirely
- *   unknown (e.g. an undeclared function call `h(x)`);
- * - an already-`broadcastable<…>` type — propagation through nested arithmetic
- *   (`Add(Multiply(2, h(x)), -1)`), including a symbol *declared*
- *   `broadcastable<…>`; or
- * - a **union with a `broadcastable<…>` branch** (`number |
- *   broadcastable<number>`) — the operand may hold the collection half of
- *   the lift at runtime, so the scalar reading is not safe. A union whose
- *   collection branch is statically visible (`number | list<number>`) is
- *   NOT this predicate's case: the dedicated union lift
- *   (`scalarOrCollectionUnionBranches`) already types it per branch, more
- *   precisely than a `broadcastable` wrapper could.
+ * A declaration of `any` or `value` permits a collection. An undeclared
+ * symbol in arithmetic is different. Numeric inference can narrow it to
+ * a scalar, so typing `2x` must give the same result before and after
+ * inference. For If and Which, inspect the arms because one undeclared
+ * symbol can make the whole selection's type unknown.
  *
- * A bare **symbol** with a top type is admitted only when the user DECLARED
- * it `any` or `value` (user decision 2026-10-17, Tycho ledger row 379): such
- * a symbol is never refined by inference, and its value may be a list, a
- * point or a matrix (`2·(1, 2, 3)` evaluates to `(2, 4, 6)`), so an
- * element-wise operator over it answers the symbol's own type (the lift
- * reduces `broadcastable<any>` to `any`). An undeclared symbol is EXCLUDED:
- * it types `unknown` only until the surrounding arithmetic's
- * `checkNumericArgs` infers it scalar-numeric, so treating it as
- * possibly-a-collection would be order-dependent (`2x` on a cold engine would
- * type `broadcastable<number>` while a warm one gives `number`) and would
- * mis-route the invisible-operator multiply-vs-Tuple gate (`6n`,
- * `(abc)(xyz)`). An application's top-typed result is never refined by
- * inference, so it genuinely may resolve to a collection at runtime. The
- * predicate also excludes an inferred-`number` symbol: `Add(2, x)` stays
- * `number` and `Multiply(2, x)` stays `number` (see the "non-interference
- * with scalars" pins in `list-broadcast-typing.test.ts`). Statically-visible
- * collection/tuple/tensor operands are handled by the dedicated branches that
- * fire before this predicate is consulted.
- *
- * `options.declaredSymbols: false` restores the scalar reading of a declared
- * `any`/`value` symbol, and reads a top-typed application of a LIBRARY
- * element-wise operator through its operands (`2a + 1` with `a: any` is
- * typed `any` because `a` is, and is read as a scalar here). The compiled
- * lanes pass it: compiled code reads such a symbol as a scalar (`Abs(z)`
- * with `z: any` compiles to `_SYS.absAny(z)`, not to a broadcast of it), and
- * a consumer that declares every parameter `any` would otherwise pay a
- * broadcast wrapper at every arithmetic site. A call of a user function
- * typed `any` keeps its reading: its body may build a list.
- *
- * A top-typed SELECTION (`If`, `Which`) is as collection-shaped as its arms:
- * its value is the value of one arm, and its type is `unknown` as soon as
- * one arm is an undeclared symbol (the `If` type handler does not drop an
- * `unknown` branch from the join). So `If(d < 0, a, 5)` with an undeclared
- * `a` is read through its arms, `a` and `5`, as the bare `a` would be, and
- * `If(d < 0, a, 5) + z` still compiles.
+ * With `declaredSymbols: false`, the compiler treats these host inputs
+ * as scalars and checks the operands of library element-wise calls.
+ * A user function can build a list even from scalar inputs, and a block
+ * local can hold a collection assigned within the program.
  */
 export function isPossiblyCollectionTyped(
   expr: Expression,
@@ -4755,14 +4772,8 @@ export function isPossiblyCollectionTyped(
   // `unknown`. Like a `broadcastable<R>`, its value is a scalar or a
   // collection that only the run-time value decides.
   if (openDepthScalarArms(t) !== undefined) return true;
-  // A `broadcastable<…>` branch inside a union hides its collection-ness the
-  // same way a bare `broadcastable<…>` does: a valueless `b: number |
-  // broadcastable<number>` may hold a list at runtime, so `2b` typed as a
-  // plain scalar was a lie (the enumeration side was already honest —
-  // `Sum(b)` stays inert through `unionMayHoldACollection`). Only the
-  // `broadcastable` branches count here: a statically-visible collection
-  // branch (`number | list<number>`) is typed per branch by the dedicated
-  // union lift instead, which is the sharper answer.
+  // A union can hide a list inside `broadcastable<T>`. Explicit list
+  // arms such as `number | list<number>` are already typed separately.
   if (t.kind !== 'union') return false;
   return t.types.some((branch) => {
     const b = resolveTypeAlias(branch);
@@ -5199,6 +5210,34 @@ export function isCollectionShaped(x: Expression): boolean {
 }
 
 /**
+ * True when the value of `x` is a collection by its type, or by its structure:
+ * the application of an element-wise library operator to such an operand. The
+ * type of `x * [5, 6]` with `x: any` is `any`, and so is the type of its sine,
+ * but the value of both is a list.
+ *
+ * An operand typed `any` or `unknown` is not enough: `sin(f(x))` with `f`
+ * undeclared is a scalar in almost every program. A string operand is not
+ * enough either: an element-wise operator reads it whole, so `Symbol("x1")` is
+ * not a list. Only its type is read, not the value of a symbol (`isTextAtom()`),
+ * which can call a function of the host.
+ */
+export function isListValued(x: Expression): boolean {
+  // A shared operand is visited once.
+  let seen: Set<Expression> | undefined;
+  const visit = (e: Expression): boolean => {
+    if (e.type.facts.collection === false) return false;
+    if (isCollectionShaped(e)) return true;
+    if (!isFunction(e) || seen?.has(e) || !isLibraryOperator(e)) return false;
+    seen ??= new Set();
+    seen.add(e);
+    return e.ops.some(
+      (op, i) => mapsElementsOf(e, i) && !op.type.matches('string') && visit(op)
+    );
+  };
+  return visit(x);
+}
+
+/**
  * True when `x` is a collection by its type and has no collection value yet
  * (`L` or `L + 1` with `L: list<real>`). A zero times such an operand keeps the
  * operand: `0·L` is a list of zeros of the length of `L`, and the length is
@@ -5209,9 +5248,49 @@ export function isCollectionShaped(x: Expression): boolean {
  * has a union type with a list member, and is a scalar in almost every program.
  * There a false positive of that test only holds a broadcast. Here it would stop
  * `sin(f(x)) - sin(f(x))` from folding to `0`.
+ *
+ * An element-wise application with a list as an operand is a list whatever its
+ * type is (`isListValued()`): the type of `x * [5, 6]` with `x: any` is `any`.
  */
 export function isUnresolvedList(x: Expression): boolean {
-  return isCollectionShaped(x) && isUnresolvedCollectionOperand(x);
+  if (isCollectionShaped(x)) return isUnresolvedCollectionOperand(x);
+  return isListValued(x);
+}
+
+/**
+ * True when a simplification rule can replace `original` by `result`, as far
+ * as the lists of `original` are concerned. The value of an element-wise
+ * expression has one element for each element of the lists it is computed
+ * from, so the result must be computed from the same lists: `cos(L)` can
+ * replace `cos(L)³ + cos(L)·sin(L)²`, and the number 1 cannot replace
+ * `sin(L)² + cos(L)²`, whose value is a list of ones.
+ *
+ * As for `isUnresolvedList()`, a type that only may hold a collection does not
+ * count: `sin(f(x))² + cos(f(x))²` with `f` undeclared is 1.
+ */
+export function keepsCollections(
+  result: Expression,
+  original: Expression
+): boolean {
+  if (!isListValued(original)) return true;
+  const kept = elementSources(result);
+  return elementSources(original).every((x) => kept.some((y) => y.isSame(x)));
+}
+
+/** The collections that the elements of `x` are computed from: `L` for
+ * `2sin(L) + 1`, and `Rest(L)` for `Rest(L) + Length(L)`. The operands of an
+ * operator that is not element-wise are not searched, because its value does
+ * not have one element for each element of them. Neither are those of an
+ * operator that gives a list for each element: `PrimeFactors(L)` is a list of
+ * lists. */
+function elementSources(x: Expression): Expression[] {
+  if (!isListValued(x)) return [];
+  const def = x.operatorDefinition;
+  if (!isFunction(x) || def?._mapsEveryOperand !== true) return [x];
+  const cell = functionResult(def.signature.type);
+  if (cell !== undefined && isSubtype(cell, COLLECTION_SHAPE_TYPE)) return [x];
+  const sources = x.ops.flatMap(elementSources);
+  return sources.length > 0 ? sources : [x];
 }
 
 /**
@@ -6130,6 +6209,23 @@ export function broadcastOverIndexedCollections(
 }
 
 /**
+ * The collection that the operand `x` of a broadcast stands for: the value of
+ * a local of a block whose type does not say that it holds a collection, and
+ * `x` itself otherwise.
+ *
+ * In `(v) => { let w = 2v; w + 1 }`, the type of `w` is `number`, the scalar
+ * reading of `v`, and `w` holds a list when `v` does. A `Map` over the symbol
+ * would be refused for that type, and once the block has ended nothing would
+ * say that the `Map` is a collection.
+ */
+function localCollectionValue(x: Expression): Expression {
+  if (!isSymbol(x) || x.valueDefinition?._blockLocal !== true) return x;
+  if (x.type.matches('collection<any>')) return x;
+  const value = x.value;
+  return value?.isCollection ? value : x;
+}
+
+/**
  * Build the lazy `Map` form of an element-wise broadcast of `operator` over the
  * broadcast operands of `ops` (those for which `isBroadcastOperand` is true).
  * Every broadcast operand becomes a source collection of the `Map` and a fresh,
@@ -6221,7 +6317,7 @@ export function lazyBroadcastMap(
         params.push(ce._fn('Typed', [p, typeOperand], { canonical: false }));
       }
       bodyArgs.push(p);
-      cols.push(x);
+      cols.push(localCollectionValue(x));
     } else {
       bodyArgs.push(x);
     }
@@ -6485,29 +6581,34 @@ export function lazyBroadcastOrigin(
  * the body in the numeric marker `NumericApproximation` only when the
  * broadcast is CONSTRUCTED under `.N()`).
  *
- * Return a `Map` over the same sources whose mapping-function body is wrapped
- * in the numeric marker `NumericApproximation(…)`, so every element
+ * For a pure map, return a `Map` over the same sources with its mapping
+ * function's body wrapped in `NumericApproximation(…)`, so every element
  * numericizes on access — laziness preserved. The marker gives the result of
  * the `.N()` method (an integer stays exact), not of the `N` operator.
  * Returns `undefined` when `expr` is not such a `Map`, or its body is already
  * wrapped in the marker or in `N` (idempotence: `x.N().N()` must not grow the
  * wrapping; a body in `N` is already numeric).
  *
+ * An impure map whose walk can be kept supplies its own elements, so that
+ * readers of a completed sample share the original map's draws.
+ *
  * The rewrap is **memoized per original instance**: repeated `.N()` calls on
  * one logical `Map` return the *same* rewrapped instance, so any per-instance
  * state keyed on the rewrapped `Map` (the auto-compile cache in
  * `library/map-auto-compile.ts`) survives across top-level drains. The rewrap
- * is purely structural (built from `fn.json`, or around `fn` itself for a
- * closure), so the memo needs no invalidation — with one exception: a rewrap
- * whose callback is the function literal that a value-bound SYMBOL holds at
- * this moment (see `boundLiteral` below) depends on the frame it was made
+ * depends on whether the reader needs the original sample, which can change when a name
+ * is reassigned. A rewrap whose callback is the function literal a symbol
+ * holds at this moment (see `boundLiteral` below) depends on the frame it was made
  * in, and is not memoized. The body `Map(h, [1, 2, 3])` of `f(h) := …` is one
  * instance for every application of `f`; a memoized rewrap would map the
  * callback of the first application in all later ones. Per-instance
  * semantics stay as item 40 ratified: a `subs()` or re-boxed copy is a new
  * original and runs cold.
  */
-const lazyMapNRewraps = new WeakMap<Expression, Expression>();
+const lazyMapNRewraps = new WeakMap<
+  Expression,
+  { shareSample: boolean; value: Expression }
+>();
 
 /** A literal collection with fewer elements is searched element by element:
  * an index costs more than it saves. */
@@ -6565,12 +6666,18 @@ export function lazyMapNumericApproximation(
   ce: Expression['engine'],
   expr: Expression
 ): Expression | undefined {
-  const memo = lazyMapNRewraps.get(expr);
-  if (memo !== undefined) return memo;
   if (!isFunction(expr, 'Map')) return undefined;
   const fn = expr.op1;
   if (!isSymbol(fn) && !(isFunction(fn, 'Function') && fn.nops >= 1))
     return undefined;
+  // A callback that writes to an enclosing scope cannot share a stored
+  // walk. Keep the numeric marker on that callback so the compiler checks
+  // its effects. The write test can be conservative about unknown effects,
+  // so check the memo before giving up a sample (CE-5205).
+  const shareSample =
+    !expr.isPure && (writesNoVariable(fn) || elementMemoCanKeep(expr));
+  const memo = lazyMapNRewraps.get(expr);
+  if (memo?.shareSample === shareSample) return memo.value;
 
   // Wrap the body INSIDE the canonical `Block` wrapper: `Block` evaluates its
   // result without propagating the approximation flag, so `N(Block(sin(_)))`
@@ -6582,6 +6689,15 @@ export function lazyMapNumericApproximation(
     // Idempotence: the body already numericizes.
     if (body.operator === 'NumericApproximation' || body.operator === 'N')
       return undefined;
+  }
+
+  // Rebuilding an impure callback would give it a second element memo.
+  // Read the original map first, then approximate each result (CE-5205).
+  if (shareSample) {
+    const rounded = mapNumericElements(expr);
+    if (rounded !== expr && readsOnlyGlobalBindings(ce, expr))
+      lazyMapNRewraps.set(expr, { shareSample, value: rounded });
+    return rounded;
   }
 
   // A type that inference wrote for a parameter of the callback (the type of
@@ -6754,8 +6870,133 @@ export function lazyMapNumericApproximation(
   // `Map(k ↦ Map(j ↦ k + j, [10, 20]), [1, 2])` under `.N()` gave
   // `[[11, 21], [11, 21]]`, not `[[11, 21], [12, 22]]`.
   if (boundLiteral === undefined && readsOnlyGlobalBindings(ce, expr))
-    lazyMapNRewraps.set(expr, rewrapped);
+    lazyMapNRewraps.set(expr, { shareSample, value: rewrapped });
   return rewrapped;
+}
+
+/** Whether `expr` evaluates a body for its elements: an operand is a function,
+ * or the operator has a scope (`Comprehension`). */
+export function hasCallback(expr: Expression & FunctionInterface): boolean {
+  return (
+    expr.operatorDefinition?.scoped === true ||
+    expr.ops.some((x) => x.type.matches('function'))
+  );
+}
+
+/** Whether `value` is a lazy view that only selects or moves the elements of
+ * its operands, such as `Reverse(xs)`. */
+function isViewWithoutCallback(value: Expression & FunctionInterface): boolean {
+  return value.isLazyCollection && !hasCallback(value);
+}
+
+/** The lazy operators whose elements are computed exactly when they are read,
+ * also under a numeric request: a predicate or a reducer reads the exact
+ * element, and the statements of a comprehension run exactly. */
+const EXACT_ELEMENT_OPERATORS: ReadonlySet<string> = new Set([
+  'Comprehension',
+  'Differences',
+  'DropWhile',
+  'Filter',
+  'Iterate',
+  'ParallelComprehension',
+  'Scan',
+  'TakeWhile',
+]);
+
+/**
+ * Whether the lazy collection `xs` gives exact elements after an evaluation
+ * under a numeric request: a `Filter` or a comprehension, or a view over one
+ * (`Reverse(Filter(xs, p))`). False when each element is its own approximation (an integer, a
+ * string, a boolean).
+ */
+export function givesExactElements(xs: Expression): boolean {
+  if (!isFunction(xs) || !xs.isLazyCollection || !isLibraryOperator(xs))
+    return false;
+  if (!EXACT_ELEMENT_OPERATORS.has(xs.operator))
+    return isViewWithoutCallback(xs) && xs.ops.some(givesExactElements);
+  const element = collectionElementType(xs.type.type);
+  return (
+    element === undefined ||
+    element === 'never' ||
+    !(
+      isSubtype(element, 'integer') ||
+      isSubtype(element, 'string') ||
+      isSubtype(element, 'boolean')
+    )
+  );
+}
+
+/** The maps that `mapNumericElements()` gave. */
+const ROUNDING_MAPS = new WeakSet<Expression>();
+
+/**
+ * The lazy collection of the numeric approximations of the elements of `xs`,
+ * a collection for which `givesExactElements()` is true. It is the value of
+ * `xs` under a numeric request: `Map(_1 ↦ NumericApproximation(_1), xs)`.
+ *
+ * `xs` itself when it has no elements to read yet (a source or a predicate that
+ * reads a symbol with no value), or when it has keys, which a `Map` does not
+ * keep.
+ */
+export function approximatedElements(xs: Expression): Expression {
+  if (
+    xs.isEnumerableCollection === false ||
+    xs.type.matches('dictionary') ||
+    (isFunction(xs) &&
+      xs.ops.some((x) => x.type.matches('function') && x.unknowns.length > 0))
+  )
+    return xs;
+  return mapNumericElements(xs);
+}
+
+/** Round the original elements lazily. A map can return a formula with
+ * free names and still have a numeric part to approximate. */
+function mapNumericElements(xs: Expression): Expression {
+  const ce = xs.engine;
+  const symbols = new Set(xs.symbols);
+  let k = 1;
+  while (symbols.has(`_${k}`)) k += 1;
+  const param = ce.symbol(`_${k}`, { canonical: false });
+  // The literal is not canonical: `Map` gives its parameter the type of the
+  // elements of `xs`.
+  const fn = ce._fn(
+    'Function',
+    [ce._fn('NumericApproximation', [param], { canonical: false }), param],
+    { canonical: false }
+  );
+  const result = libraryFunction(ce, 'Map', [fn, xs]);
+  if (!isFunction(result, 'Map') || !result.isValid) return xs;
+  ROUNDING_MAPS.add(result);
+  return result;
+}
+
+/** Whether `xs` is a map that only rounds the elements of its source
+ * (`mapNumericElements()`). */
+export function onlyRoundsElements(xs: Expression): boolean {
+  return ROUNDING_MAPS.has(xs);
+}
+
+/** The collection of the exact elements of `xs`: the source of a map that only
+ * rounds them (`onlyRoundsElements()`), and `xs` otherwise.
+ *
+ * The evaluation that made the map recorded the activation of the call on the
+ * map, and the source reads the local variables of the call through it. The
+ * source can be a node of the body of the function, which every call reads, so
+ * a copy of it gets the record. */
+export function withoutRounding(xs: Expression): Expression {
+  if (!isFunction(xs) || !onlyRoundsElements(xs)) return xs;
+  const source = xs.ops[1];
+  if (
+    !isFunction(source) ||
+    lazyViewActivationOf(xs) == null ||
+    hasLazyViewRecord(source)
+  )
+    return source;
+  const copy = xs.engine._fn(source.operator, source.ops, {
+    scope: source.localScope,
+  });
+  shareLazyViewRecord(xs, copy);
+  return copy;
 }
 
 /**

@@ -1,3 +1,4 @@
+import { foldZeroProducts } from '../boxed-expression/maybe-zero.js';
 import type {
   BoxedValueDefinition,
   EvaluateOptions,
@@ -27,7 +28,10 @@ import {
   numericMissingSlot,
   resolveTypeForCompilation,
 } from '../../common/type/utils.js';
-import { conditionalValue } from '../boxed-expression/conditional-value.js';
+import {
+  conditionalValue,
+  wholeRestriction,
+} from '../boxed-expression/conditional-value.js';
 import { asFloat } from '../boxed-expression/float-result.js';
 import { selectionOverValues } from '../boxed-expression/literal-selection.js';
 import {
@@ -486,6 +490,7 @@ export function constantBigOpOverInfiniteDomain(
   if (!body || indexes.length !== 1) return undefined;
   const idx = indexes[0];
   if (!isFunction(idx) || !isSymbol(idx.op1)) return undefined;
+  body = foldZeroProducts(body, [idx.op1.symbol]);
   if (body.symbols.includes(idx.op1.symbol)) return undefined;
   // The range must have infinitely many terms. An empty range
   // (`Limits(k, +∞, 5)`) gives the identity, 0 or 1, through the usual
@@ -1048,6 +1053,7 @@ export function symbolicSumClosedForm(
   const lower = limits.op2;
   const upper = limits.op3;
   if (!index || !lower || !upper) return undefined;
+  body = foldZeroProducts(body, [index]);
   // A `Nothing` bound is not a value, and the closed forms below substitute
   // the bounds into the body, so such a sum stays symbolic. The `Sum`
   // handlers put the default bounds 1 and +∞ in place of a clause with no
@@ -1060,6 +1066,7 @@ export function symbolicSumClosedForm(
   // substituted either: its value may be a string or a tuple.
   if (boundMayNotBeNumber(lower) || boundMayNotBeNumber(upper))
     return undefined;
+  if (body.isSame(0)) return ce.Zero;
   // A bound proved not to be an integer is not substituted: the enumeration
   // rounds it down, and the closed form would not (`boundIsNotInteger()`).
   if (boundIsNotInteger(lower) || boundIsNotInteger(upper)) return undefined;
@@ -1459,6 +1466,7 @@ export function finiteTelescopingProduct(
     return undefined;
   const index = isSymbol(limits.op1) ? limits.op1.symbol : undefined;
   if (!index) return undefined;
+  body = foldZeroProducts(body, [index]);
   // A bound that is not a number literal (a symbol with a value, `2 + 3`)
   // is read through its exact value, as the fold reads it.
   const integer = (bound: Expression): number | undefined => {
@@ -2137,6 +2145,7 @@ export function infiniteSumClosedForm(
   const lower = limits.op2;
   const upper = limits.op3;
   if (!index || !lower || !upper) return undefined;
+  body = foldZeroProducts(body, [index]);
   if (!(upper.isInfinity === true && upper.isPositive === true))
     return undefined;
 
@@ -2764,6 +2773,7 @@ export function infiniteProductClosedForm(
   const lower = limits.op2;
   const upper = limits.op3;
   if (!index || !lower || !upper) return undefined;
+  body = foldZeroProducts(body, [index]);
   if (!(upper.isInfinity === true && upper.isPositive === true))
     return undefined;
   if (!lower.isInteger) return undefined;
@@ -2919,6 +2929,7 @@ export function divergentInfiniteProduct(
   const lower = limits.op2;
   const upper = limits.op3;
   if (!index || !lower || !upper) return undefined;
+  body = foldZeroProducts(body, [index]);
   if (!(upper.isInfinity === true && upper.isPositive === true))
     return undefined;
   if (!isNumber(lower) || !lower.isInteger) return undefined;
@@ -3930,6 +3941,7 @@ function acceleratedInfiniteProductWalk(
   let overflow = false;
   const tailSamples = new DoublingSamples();
   const partialLogSum = (x: number): number => {
+    if (invalid) return NaN;
     let j = Math.round(x);
     if (j < 0) return 0;
     if (j > MAX_TERMS) {
@@ -3942,6 +3954,10 @@ function acceleratedInfiniteProductWalk(
     }
     for (let i = cachedJ + 1; i <= j; i++) {
       cachedLogSum += logTerm(termIndexAt(i));
+      // The product is then declined: the walk stops, as the sum's does. The
+      // factor `1/k!` is 0 as a double from `k = 171`, and the walk computed
+      // the exact factorials up to `MAX_TERMS`.
+      if (invalid) return NaN;
       tailSamples.record(i, cachedLogSum);
       // The walk to `MAX_TERMS` honors the engine deadline, as the sum's does.
       if ((i & 0xff) === 0) checkDeadline(ce._deadlineFrame);
@@ -5037,7 +5053,9 @@ export const NON_ENUMERABLE_DOMAIN = Symbol('non-enumerable-domain');
 
 /**
  * The result of `reduceBigOp()` for a body with no indexing set whose value
- * is not a collection and has a free variable (`\sum x^k`). No index is
+ * is not a collection and has a free variable (`\sum x^k`), or is a
+ * collection under a condition that is not decided (`Sum(f(x))` with
+ * `f(t) = If(t > 0, [1, 2])`). No index is
  * given, so the operator stays unevaluated. It holds the evaluated body,
  * and the caller returns the operator over that value: the lazy `Sum` and
  * `Product` hold their operands, so a handler that returns `undefined`
@@ -5049,14 +5067,18 @@ export class UnindexedBody {
 }
 
 /**
- * The result of `reduceBigOp()` for a body with no indexing set whose value
- * is a tuple (`Sum(At(L, 1))` with `L: any` holding `[(1, 2), (3, 4)]`): a
- * tuple is a value, not a collection, and the reductions refuse it with
- * `incompatible-type` (`docs/plans/2026-11-29-tuple-as-value.md`, decision
- * D2). The caller returns `error`.
+ * The result of `reduceBigOp()` when the value of the operator is known
+ * without a fold. The caller returns `value`.
+ *
+ * - A body with no indexing set whose value is a tuple (`Sum(At(L, 1))` with
+ *   `L: any` holding `[(1, 2), (3, 4)]`): a tuple is a value, not a
+ *   collection, and the reductions refuse it with `incompatible-type`
+ *   (`docs/plans/2026-11-29-tuple-as-value.md`, decision D2).
+ * - An index over an absent collection (`Sum(k, Element(k, Missing))`): the
+ *   value is `Missing`, as it is for `Sum(Missing)`.
  */
-export class RefusedBody {
-  constructor(readonly error: Expression) {}
+export class DecidedReduction {
+  constructor(readonly value: Expression) {}
 }
 
 /**
@@ -5587,7 +5609,7 @@ export function* reduceBigOp<T>(
   | typeof NON_ENUMERABLE_DOMAIN
   | typeof NON_ENUMERABLE_BOUNDS
   | UnindexedBody
-  | RefusedBody
+  | DecidedReduction
   | undefined
   | PromiseLike<T | null>,
   any,
@@ -5609,6 +5631,7 @@ export function* reduceBigOp<T>(
     // a `Sort` that could not order them (`Reverse(Sort([3, x, 1]))`) is
     // read as the source of the `Sort`.
     const collection = orderIndependentSource(body.evaluate());
+    if (wholeRestriction(collection)) return new UnindexedBody(collection);
     // A collection whose iterator declines (e.g. symbolic elements or
     // bounds) would fold to the bare initial value: keep it symbolic.
     return yield* reduceCollectionOrDecline(collection, fn, initial);
@@ -5624,7 +5647,11 @@ export function* reduceBigOp<T>(
     // and hand back the list unchanged.
     if (options?.numericApproximation && options.foldValue !== undefined) {
       const numeric = body.evaluate({ numericApproximation: true });
-      if (numeric.isCollection && isWalkableFiniteCollection(numeric)) {
+      if (
+        numeric.isCollection &&
+        !wholeRestriction(numeric) &&
+        isWalkableFiniteCollection(numeric)
+      ) {
         const folded = options.foldValue(numeric);
         if (folded !== undefined) return folded;
       }
@@ -5632,15 +5659,16 @@ export function* reduceBigOp<T>(
     // The fold does not depend on the order of the elements, so a `Sort`
     // that could not order them (`Sort([3, x, 1])`) is read as its source.
     const value = orderIndependentSource(body.evaluate());
+    if (wholeRestriction(value)) return new UnindexedBody(value);
     if (value.isCollection) {
       if (!isWalkableFiniteCollection(value)) return NON_ENUMERABLE_DOMAIN;
       const folded = options?.foldValue?.(value);
       if (folded !== undefined) return folded;
       return yield* reduceCollectionOrDecline(value, fn, initial);
     }
-    // A tuple is a value, not a collection: see `RefusedBody`.
+    // A tuple is a value, not a collection: see `DecidedReduction`.
     if (isFunction(value, 'Tuple'))
-      return new RefusedBody(
+      return new DecidedReduction(
         value.engine.typeError('collection', value.type, value)
       );
     // A body that is DEFINITELY collection-typed but carries no value — a
@@ -5672,7 +5700,7 @@ export function* reduceBigOp<T>(
     // still sum (`number | vector<2>`, `number | set<number>`) and so do the
     // ones a broadcast treats as atomic (`number | tuple<number, number>`,
     // whose `Sum` refuses the tuple once it arrives, as a tuple is not a
-    // collection: see `RefusedBody`; `number | string`).
+    // collection: see `DecidedReduction`; `number | string`).
     //
     // A body that MIGHT become a collection is declined for the same reason:
     // a `broadcastable<T>`-typed body (`2 + h(x)` for a not-yet-defined `h`,
@@ -5750,6 +5778,8 @@ export function* reduceBigOp<T>(
         return typedResult.value;
       }
       if (typedResult.status === 'non-enumerable') {
+        if (typedResult.reason === 'absent-domain')
+          return new DecidedReduction(ce.Missing);
         // Signal that the domain is non-enumerable
         return NON_ENUMERABLE_DOMAIN;
       }

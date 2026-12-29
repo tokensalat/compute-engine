@@ -1,9 +1,9 @@
+import { openPolynomial } from '../boxed-expression/polynomial-value.js';
 import {
   registerResultStorage,
   registerSymbolicServices,
   registerValueFamily,
 } from './machine-alternatives.js';
-import { rederiveReadersOfRedeclared } from './redeclaration.js';
 import {
   isMultiPosition,
   selectionWrite,
@@ -84,7 +84,10 @@ import {
   expectsCharacterNotString,
   inferNumericArgs,
 } from '../boxed-expression/validate.js';
-import { isLibraryDefinition } from '../boxed-expression/implicit-variable-rule.js';
+import {
+  implicitVariableCandidates,
+  isLibraryDefinition,
+} from '../boxed-expression/implicit-variable-rule.js';
 import {
   collectTuplePattern,
   tuplePatternCellRoots,
@@ -169,8 +172,7 @@ import {
   captureAtCreation,
   callFrameBroadcastLengths,
   exactArgumentSources,
-  exactSourceOfComputed,
-  recordsWrittenArguments,
+  roundedWhenLarge,
   isPayloadMarkerOfApplication,
   literalArgumentsWithDefaults,
   noteShieldedResult,
@@ -199,7 +201,10 @@ import {
   markValueFreeScope,
   scopeActivationTemplate,
 } from '../boxed-expression/ambient-chain.js';
-import { setExactValueSource } from '../boxed-expression/exact-argument-source.js';
+import {
+  isNumericFrame,
+  suspendNumericFrame,
+} from '../boxed-expression/numeric-frame.js';
 import {
   isDeclaredLocal,
   markAssignedLocal,
@@ -422,15 +427,14 @@ import {
 } from '../boxed-expression/pattern-utils.js';
 import { canonical } from '../boxed-expression/canonical-utils.js';
 import {
-  beforeFunctionIsReplaced,
   bindingInContext,
   callableBindingInContext,
   definitionBeforeValue,
   evaluateInOwnBindings,
-  markBlockInitializerFrame,
   markRefusedDeclaration,
   readsActivationHalf,
   replacedProgramConstant,
+  programBindings,
   rewriteWithBinders,
   withBorrowedBinding,
   withCallableBinding,
@@ -438,7 +442,6 @@ import {
 import {
   resultVariableNames,
   scopeForRebuild,
-  withSetBuilderNames,
 } from '../boxed-expression/binding-sites.js';
 import { isTensorProductOperand } from '../boxed-expression/order.js';
 import {
@@ -472,6 +475,9 @@ import {
   formulaSymbols,
   withDecidedJuxtapositions,
   withBodiesReadingUnknowns,
+  needsNumericResult,
+  numericResult,
+  withNumericResult,
 } from '../boxed-expression/utils.js';
 import {
   checkTypeConstructorNamespace,
@@ -499,7 +505,6 @@ import {
   noteCanonInstallSkippedName,
   noteEffectContractRefusal,
   noteSkippedGenericClause,
-  singleClauseOrigin,
   type EffectContract,
 } from '../clause-identity.js';
 import {
@@ -580,6 +585,7 @@ import {
   unionEffectSets,
 } from '../../common/type/effects.js';
 import {
+  givesExactElements,
   canEnumerateOperand,
   isEnumerableSource,
   isPointListReading,
@@ -589,13 +595,18 @@ import {
   lazyBroadcastMapIfNeeded,
   zipBroadcast,
   countBeforeListing,
+  operandOfOneWalk,
   isWalkableFiniteCollection,
   isWalkableWhenCounted,
+  effectWalkLimit,
+  impureCountIsReadByWalk,
+  listedByOneWalk,
   listElementType,
   mayCarryDimensions,
   shapedBroadcastResultType,
   typeCouldBeCollection,
   withApproximatedInferredParams,
+  withoutRounding,
 } from '../collection-utils.js';
 import { validatedLiteralApplicationOperands } from '../boxed-expression/box.js';
 import { selfCallSignatureOf } from '../boxed-expression/named-arguments.js';
@@ -914,12 +925,29 @@ function isConstantLiteral(f: Expression): boolean {
   return fixed === 0 && !variadic;
 }
 
+/** Prefer unknowns. If a previous cell assigned all the names, the
+ * formula can still supply a variable, as it does for Limit (CE-4090). */
+function evaluateAtLiteral(expr: Expression): Expression | undefined {
+  const fn = canonicalFunctionLiteral(expr);
+  if (
+    !isFunction(fn, 'Function') ||
+    fn.nops !== 1 ||
+    !isFunction(expr) ||
+    expr.operator === 'Function'
+  )
+    return fn;
+  const names = implicitVariableCandidates(expr);
+  if (names.length === 0) return fn;
+  return canonicalFunctionLiteral(expr, {
+    params: names.map((name) => expr.engine.box(name, { form: 'raw' })),
+  });
+}
+
 /**
  * The function that `EvaluateAt` applies when its first operand `expr` is
  * written as an expression, not as a function literal, with `pointCount`
  * operands after it (one point, or two bounds), and a point of
- * `coordinates` coordinates (`1` for two bounds). `undefined` when `expr`
- * is not a function.
+ * `coordinates` coordinates (`1` for two bounds).
  *
  * The literal made from an expression has all its free variables as
  * parameters. When there are more of them than the coordinates of the
@@ -931,17 +959,15 @@ function isConstantLiteral(f: Expression): boolean {
  * `\left.\left(F\right)\right|_{t=a}^{b}` to name the variable. A point that
  * is a `Tuple` gives one coordinate per parameter: `(x·y)|_{(1, 2)}` is `2`.
  *
- * `fn` is the literal with all the free variables as parameters, when the
- * caller has it already.
+ * `fn` is the literal with the parameters chosen by `evaluateAtLiteral()`.
  */
 function evaluateAtCallee(
   ce: ComputeEngine,
   expr: Expression,
   pointCount: number,
   coordinates: number,
-  fn: Expression | undefined = canonicalFunctionLiteral(expr)
-): Expression | undefined {
-  if (!fn) return undefined;
+  fn: Expression
+): Expression {
   if (
     (pointCount === 1 || pointCount === 2) &&
     !isFunction(expr, 'Function') &&
@@ -1132,9 +1158,13 @@ function delimitedOperands(
  * more than one character (`"zz"`, `"Nothing"`); in this text, where a string
  * has no quotes, the quotes would make it read as a string. A string inside a
  * collection keeps its quotes (`["a", zz]`). */
-function valueText(x: Expression): string {
+function valueText(x: Expression, printing = false): string {
   if (isString(x) || isCharacter(x)) return x.string;
-  return textualForm(x, { symbols: LITERAL_CONSTANT_WORDS, bareSymbols: true });
+  return textualForm(
+    x,
+    { symbols: LITERAL_CONSTANT_WORDS, bareSymbols: true },
+    printing
+  );
 }
 
 /**
@@ -1306,7 +1336,6 @@ function withOuterNames<T>(
     ? tuplePatternNames(target)
     : [sym(target)];
   const outer = new Map<string, BoxedDefinition>();
-  let followsProgram = false;
   for (const name of names) {
     if (name === undefined) continue;
     const local = scope.bindings.get(name);
@@ -1335,15 +1364,7 @@ function withOuterNames<T>(
       if (s === parameter?.body) break;
     }
     const outerDef = found ?? parameter?.def;
-    if (outerDef !== undefined) {
-      outer.set(name, outerDef);
-      if (
-        isValueDef(outerDef) &&
-        outerDef.value._programVariable &&
-        !local.value._programVariable
-      )
-        followsProgram = true;
-    }
+    if (outerDef !== undefined) outer.set(name, outerDef);
     // With no binding of the name around the declaration, an initializer
     // that names it outside its function literals reads a new binding with
     // no value, not the local: the local has no value until the declaration
@@ -1369,7 +1390,6 @@ function withOuterNames<T>(
   // the block (`markValueFreeScope()`).
   const frame: Scope = { parent: scope, bindings: outer, noAutoDeclare: true };
   markValueFreeScope(frame);
-  if (followsProgram) markBlockInitializerFrame(frame);
   return ce._inScope(frame, () => {
     ce._pushShadowedParameters([...outer.keys()], undefined, undefined, scope);
     try {
@@ -1566,17 +1586,16 @@ function knownRuleStage(
   );
 }
 
-// ReplaceAll owns quotation, effects and traversal. Only a name or a
-// preceding pipe requests a value before matching.
+// A preceding pipe supplies its result. ReplaceAll handles a whole name
+// the same way in direct calls and in a rule stage.
 function ruleStageCall(
   ce: ComputeEngine,
   input: Expression,
   provider: Expression
 ): Expression {
-  const target =
-    isSymbol(input) || isFunction(input, 'Pipe')
-      ? libraryFunction<Expression>(ce, 'Evaluate', [input])
-      : input;
+  const target = isFunction(input, 'Pipe')
+    ? libraryFunction<Expression>(ce, 'Evaluate', [input])
+    : replacementTarget(input);
   return libraryFunction(ce, 'ReplaceAll', [target, provider]);
 }
 
@@ -2701,25 +2720,21 @@ function applyApplicationOptions(
   expression: Expression | undefined,
   numericApproximation: boolean | undefined
 ): ApplyOptions {
-  // Under `.N()`, the written arguments (the operands of `expression`) are
-  // recorded behind the activations (`exactArgumentSources`), as a call of a
-  // named function records them (`applyFunctionLiteralWith`,
-  // `boxed-function.ts`), so that a jump in the body reads the exact value of
+  // Under `.N()`, the application gets the written arguments (the operands of
+  // `expression`, `exactArgumentSources`), as a call of a named function does
+  // (`applyFunctionLiteralWith`, `boxed-function.ts`), so that a jump in the body reads the exact value of
   // its operand: `Apply(x ↦ Floor(x), (25! − 1)/24!).N()` was 25, for 24.
   const exactSources =
     expression !== undefined &&
     isFunction(expression) &&
     expression.nops === ops.length &&
-    recordsWrittenArguments(engine, numericApproximation)
+    numericApproximation === true
       ? exactArgumentSources(engine, expression.ops.slice(1))
       : undefined;
   // The breadcrumb of a surplus argument names this `Apply`, whose first
   // argument is its second operand (`ApplyOptions.arityFrame`). Under `.N()`
   // the body runs with the numeric request, as the body of a named function
-  // does (`applyFunctionLiteralWith`): a jump in it then reads the recorded
-  // argument. Applied exactly, the body read the approximation bound to the
-  // parameter, and the numeric pass over the result in
-  // `applyAfterApplication` could not undo that.
+  // does (`applyFunctionLiteralWith`).
   return {
     arityFrame: { operator: 'Apply', firstArgumentIndex: 2 },
     exactSources,
@@ -3493,13 +3508,9 @@ function pipeApplicationStep(
   // `f(Nothing)`.
   //
   // Under `.N()` the application gets the numeric request, as `f(x)`
-  // does under `.N()`, and the written topic is recorded behind the
-  // activation of a function literal (`exactArgumentSources`), as
+  // does under `.N()`, and the written topic (`exactArgumentSources`), as
   // `Apply` does: a function that jumps (`Floor`, a comparison) then
-  // reads an exact topic exactly. Applied exactly, `x |> Floor` in the
-  // body of a user function read the float bound to the parameter `x`,
-  // and the numeric pass over the result (`pipeAfterApplication`) could
-  // not undo that.
+  // reads an exact topic exactly.
   return {
     kind: 'apply',
     callee,
@@ -5421,6 +5432,19 @@ function analyzeRandomDomain(
   // positional read or a walk of it gives nothing. It stays symbolic.
   if (domain.isEnumerableCollection === false) return { kind: 'symbolic' };
 
+  // The count and the element drawn are read from one walk when each walk
+  // applies a callback that is not pure (a `Filter` whose predicate changes a
+  // variable): the element could otherwise be one that the predicate refused
+  // when it was counted.
+  if (impureCountIsReadByWalk(domain) && domain.isFiniteCollection === true) {
+    const elements = listedByOneWalk(domain, Infinity, effectWalkLimit(ce));
+    if (elements === undefined) return { kind: 'symbolic' };
+    if (elements.length === 0)
+      return randomDomainError(ce, 'a non-empty collection', domain);
+    const xs = ce.function('List', elements);
+    return { kind: 'indexed', xs, n: elements.length };
+  }
+
   if (domain.isIndexedCollection) {
     const n = smallCount(domain);
     if (n === undefined) return { kind: 'symbolic' };
@@ -6149,116 +6173,38 @@ function randomListType(
 }
 
 /**
- * The value an assignment STATEMENT (`Assign`, `Declare` with an initial
- * value) stores for `value`, the evaluated right-hand side (user decision
- * 2026-09-30).
+ * An assignment or initialized declaration stores the value of the
+ * right-hand side at the statement. In `xs = filter(xs, p)`, the filter
+ * must read the previous value of xs. A host call to `ce.assign()` can
+ * still define a live expression.
  *
- * A lazy collection (`Filter`, `Map`, `Scan`, `TakeWhile`, a comprehension)
- * evaluates to itself, and keeps by NAME each variable it reads. Stored as it
- * is, it is a live view: after `let ys = filter(xs, p)`, a later `xs = [7, 8]`
- * changed `ys`; `xs = filter(xs, p)` made `xs` read itself, so every later
- * read was the same unevaluated expression (`xs = [f(c) for c in xs]`
- * overflowed the stack); and a predicate written in a loop kept the loop
- * variable by name after the loop had ended. An assignment is a statement
- * of a sequential program: it stores what the right-hand side is worth NOW.
- * So a lazy collection that is FINITE and reads a variable is replaced by
- * the list (or the set) of its elements, computed with the values the
- * variables hold at this statement. This is also what compiled code does,
- * where a filter is an array. A callback with an effect therefore runs for
- * every element at the assignment, once, and not at each later read.
+ * `listedAssignedValue()` walks nested literals, dictionary values and
+ * tagged values, including collections inside newly computed elements.
+ * It visits each distinct object once. A shared view runs its callback
+ * once per element, while two equal but distinct views run independently.
+ * Objects and arrays remain shared. Their fields and cells are handled
+ * when written (`storedPart()` and `setStoredValueHook`).
  *
- * A lazy collection that reads no variable (a range, a `Map` over a range)
- * is left as it is: nothing can change under it, and listing a range of a
- * million elements would cost memory for no gain. One that has an effect
- * (`hasListingEffect()`: its function assigns a variable outside itself,
- * prints or draws a random number, also through a named function) is
- * listed as one that reads a variable is, so that the effect happens once,
- * at the statement, and not again at each read (CE-3190).
+ * A finite view that reads a variable or has an effect is normally
+ * materialized here so later reads cannot repeat the effect. A pure range
+ * can stay lazy. A large, effect-free view can also stay lazy when the
+ * saved values fully determine its elements. For example, if k is 3 when
+ * we store `filter(1..oo, c => c > k)`, its first element remains 4 after
+ * k changes. `withOperandValues()` saves the source operands and
+ * `viewOverSavedValues()` handles the callback's free variables.
  *
- * A lazy collection that reads a variable but is not listed stays lazy, with
- * the values of its variables: an operand that is a variable is replaced
- * with the value it holds now (`withOperandValues`), and so is each variable
- * that a callback reads (`viewOverSavedValues`, CE-3184). With `k = 3`,
- * `let big = filter(1..oo, c => c > k)`, then `k = 10`, `first(big)` is `4`;
- * `xs = filter(xs, c => c > k)` filters the collection that `xs` held before
- * the statement. These collections are:
+ * `target` names the variables being written, including tuple patterns.
+ * A view that reads its own target before initialization must preserve
+ * that read. Declaring a previously unknown target for this purpose can
+ * outlast a failed assignment. `isDeclaration` selects the current scope,
+ * and `listElements` identifies list variables written by tuple leaves.
+ * `isComputedFromVariable` preserves a dependency that evaluation erased.
  *
- * - a collection whose source has more than `ce.maxCollectionSize`
- *   elements, when the saved values decide every element (`complete`): a
- *   filter of a billion numbers answers its first element at once. When they
- *   do not (the callback reads an array), it is listed;
- * - a collection that is not known to be finite;
- * - a lazy collection that is neither indexed (a list) nor typed as a set,
- *   such as a `Filter` over a dictionary, when it has no effect. A view of a
- *   dictionary or a record that has an effect is replaced by the dictionary
- *   of its entries;
- * - a collection whose elements could not be listed: the enumeration threw
- *   (a predicate that does not answer a boolean) or did not answer a list, a
- *   set or a dictionary. The failure is reported when the collection is
- *   read, as before.
+ * `snapshotRunVariables()` captures parameters and locals still named in
+ * the value. Pass the original `code` so it can resolve names in held
+ * branches in the scope of the statement.
  *
- * A lazy collection that is an element of a list, tuple or set literal
- * (`let r = [Map(h, xs)]`), a value of a dictionary
- * (`let r = {a: Map(h, xs)}`), or an operand of a tagged value of a nominal
- * type (`let r = row(Map(h, xs))` with `type row = tuple<list>`), is
- * replaced in the same way, at every depth of nested literals and tagged
- * values. Without this, `h = g` after the statement
- * changed `r[1]`, while the compiled code and the same list written with
- * calls (`[[h(1), h(2)]]`) keep the values computed with the first `h`.
- * The list that a lazy collection is replaced with is walked in the same
- * way: each element of `g = map(i => map(j => 1 - g[i][j], …), …)` is a
- * lazy `Map` that reads `g`, and stored as it is, it would read the new
- * value of `g`, that is, itself.
- * The evaluation of the literal itself already lists each finite lazy
- * element, within a budget of `ce.maxCollectionSize` elements
- * (`listedLiteralElements()` in `boxed-expression/listed-element.ts`), so most literals
- * arrive here with no lazy element. This function still lists an element
- * that the literal kept lazy because it is above that budget, when the
- * element reads a variable.
- *
- * The walk visits each distinct object of the value once. A node that is one
- * object in several operands (after `a1 := (a0, a0)`, the two operands of
- * `a1` are one list) is walked once, so the cost is linear in the number of
- * distinct nodes, not in the number of paths to them. A lazy collection that
- * is one object in several operands is listed once per assignment, and its
- * callback runs once for each element. Different objects are listed
- * separately, also when they are structurally equal. The evaluation of the
- * right-hand side makes a new object for each occurrence of a lazy
- * collection: in `r := (p, p)`, with `p` a view of 3 elements that the
- * literal keeps lazy, the two operands are two objects, and the callback
- * runs 6 times, as for `r := (p, q)` with `q` an equal view.
- *
- * A store to a field or to a cell applies it to the value, and so do the
- * constructor of an object type, to each field, and `ArrayFrom`, to each
- * cell (`storedValue()`, CE-3485), and lists what stays lazy
- * (`storedPart()`): an object or an array is shared, not copied, so the walk
- * of an assignment does not enter it.
- *
- * The host function `ce.assign()` is not changed: a host that defines one
- * name from another with an expression wants the live view.
- *
- * A variable of the run (a parameter of a call, a local of a block being
- * run) that the stored value still names is read when the value is stored
- * (`snapshotRunVariables`): a plain value is copied at the assignment.
- *
- * `target` is the operand that names the variables that the statement writes,
- * a symbol or a tuple pattern: in a collection that stays lazy, a read of one
- * that has no value yet is an error, as in one that is listed
- * (`viewOverSavedValues`). A target that has no definition is declared when
- * a lazy collection of the value reads it (`declareReadTargets()`): its read
- * is then a symbol with no value. The declaration stays when the statement
- * then fails (a tuple pattern of another length), as a later read of the
- * name declares it too.
- *
- * With `isDeclaration`, the statement declares `target` in the current scope.
- * `listElements` gives the variable of each leaf of a tuple pattern that is an
- * element of a list variable. With `isComputedFromVariable`, `value` counts as
- * a collection that reads a variable, also when it no longer names one
- * (`isSumOfVariable()`).
- *
- * `code` is the right-hand side as written. The names of a part of it that was not
- * evaluated (a branch of an undecided `If`) are the ones of the code that runs
- * (`snapshotRunVariables()`).
+ * See `docs/SCOPING-MODEL.md`, “Lazy view context lifetime”.
  */
 function assignedValue(
   ce: ComputeEngine,
@@ -6307,6 +6253,8 @@ function assignedValue(
     }
   }
   if (isComputedFromVariable) targets.computed = value;
+  // A loop under `.N()` does not make an exact number larger at each step.
+  if (isNumericFrame(ce.context.lexicalScope)) value = roundedWhenLarge(value);
   return snapshotRunVariables(
     ce,
     listedAssignedValue(ce, value, targets),
@@ -6357,10 +6305,8 @@ const REPLACED_FUNCTION_MIN_STEPS = 100;
 /**
  * List the lazy collections that the variables of the program scope `scope`
  * hold and that call the function `name`, directly or through another
- * function, before a declaration, an assignment (`f = x => …`) or a new
- * definition replaces it. Such a collection was stored lazy, because a program
- * cannot define a function twice (`readsVariable()`), but a later program of
- * the session can, and an assignment can replace it. An assignment stores what
+ * function, before an assignment (`f = x => …`) replaces its value.
+ * A declaration leaves these calls alone. An assignment stores what
  * its value is worth at the statement: after `let ys = [f(x) for x in 1..3]`,
  * a new `f` does not change `ys`.
  *
@@ -6382,54 +6328,9 @@ function listCollectionsOfReplacedFunction(
 ): Expression {
   const replacing = scope.bindings.get(name);
   if (replacing === undefined) return value;
-  // The scope still holds the function: an assignment or a `function`
-  // statement writes its new definition in the same record.
-  if (isOperatorDef(replacing))
-    return isLibraryDefinition(ce, name, replacing)
-      ? value
-      : listCollectionsThatCall(ce, scope, name, value);
-  beforeFunctionIsReplaced(replacing, () => {
-    value = listCollectionsThatCall(ce, scope, name, value);
-  });
-  return value;
-}
-
-/**
- * `listCollectionsOfReplacedFunction()` for a `function` statement of the
- * current scope, before it installs the clause `literal`: the clause replaces
- * one of an earlier program, or is added to those of an earlier program.
- *
- * A statement is installed more than once, first when it is canonicalized,
- * before any statement of its program runs. When its clause is already
- * installed, the function does not change and nothing is listed. The static
- * check of a program installs in a scope of its own, and replaces nothing.
- */
-function listCollectionsBeforeClause(
-  ce: ComputeEngine,
-  name: string,
-  literal: Expression,
-  origin: DeclarationOrigin | undefined
-): void {
-  if (ce._staticTypeCheckDepth > 0) return;
-  const scope = ce.context.lexicalScope;
-  const def = scope.bindings.get(name);
-  if (def === undefined) return;
-  // A `let f: …` of the same program can have replaced the function already:
-  // the name then has no clause.
-  const clauses = !isOperatorDef(def)
-    ? []
-    : (multiClauseState(def)?.clauses ?? [
-        {
-          literal: def.operator._lambdaLiteral,
-          origin: singleClauseOrigin(def),
-        },
-      ]);
-  const isInstalled = clauses.some((clause) =>
-    origin !== undefined && clause.origin !== undefined
-      ? isSameStatementReRegistration(clause.origin, origin)
-      : clause.literal?.isSame(literal) === true
-  );
-  if (!isInstalled) listCollectionsOfReplacedFunction(ce, scope, name);
+  if (!isOperatorDef(replacing) || isLibraryDefinition(ce, name, replacing))
+    return value;
+  return listCollectionsThatCall(ce, scope, name, value);
 }
 
 /** `listCollectionsOfReplacedFunction()` for an assignment of `value` to
@@ -6855,11 +6756,9 @@ function listedAssignedValueUncached(
  * the value it holds now, as the arguments of a call are: the source of a
  * `Filter`, the function value of a `Map` callback held by a variable. An
  * operand that is itself a lazy collection gets the same replacement. A name
- * that the scope of `e` binds (the index of a comprehension) is not an
- * operand value, nor is a variable of a set-builder, in `e` or in the
- * collections below it (`withSetBuilderNames()`): `let s = Set(k,
- * Condition(k > 0))` stores the set-builder, with a variable `k` that has a
- * value. A constant or a user function defined with `function` is not a
+ * that the scope of `e` binds (the index of a comprehension, the variable of a
+ * set-builder) is not an operand value, in `e` or in the collections below it:
+ * `let s = Set(k, Condition(k > 0))` stores the set-builder. A constant or a user function defined with `function` is not a
  * variable. A function that a `let` gives a name is (`readsVariable`): its
  * value is its literal. The value of `replaced`, a function that gets a new
  * definition, is its literal too: the new definition is written in the record
@@ -6873,7 +6772,8 @@ function withOperandValues(
   replaced?: string
 ): Expression {
   if (!isFunction(e) || !e.isLazyCollection) return e;
-  bound = withSetBuilderNames(e, bound);
+  if (e.localScope?.binderNames)
+    bound = new Set([...(bound ?? []), ...e.localScope.binderNames]);
   const ops = e.ops.map((op) => {
     if (isFunction(op)) return withOperandValues(ce, op, bound, replaced);
     if (
@@ -7184,8 +7084,8 @@ function localEffectContractRefusal(
  * shadows by rules of their own.
  *
  * The scope of the Epsil static check stands for the scope of the program
- * that it checks: a name that the scope of the program binds is not
- * inherited there.
+ * that it checks. A host declaration remains in force. An earlier program
+ * declaration is shadowed, just as it is at run time.
  */
 function definedOnlyByEnclosingScope(ce: ComputeEngine, name: string): boolean {
   const scope = ce.context.lexicalScope;
@@ -7196,6 +7096,7 @@ function definedOnlyByEnclosingScope(ce: ComputeEngine, name: string): boolean {
   if (
     ce._staticTypeCheckDepth > 0 &&
     scope.parent?.bindings.has(name) === true &&
+    !programBindings.has(scope.parent.bindings.get(name)!) &&
     ce.contextStack.some(
       (frame) =>
         frame.name === 'epsil:static-check' && frame.lexicalScope === scope
@@ -11560,17 +11461,6 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
           return statement;
         }
 
-        // Before the target is loosened below, and before the clause is
-        // installed: the stored collections call the definition of the
-        // earlier programs.
-        if (symbolName !== undefined && !isCtorTarget)
-          listCollectionsBeforeClause(
-            ce,
-            symbolName,
-            args[1],
-            statementOrigin(ce, args[0])
-          );
-
         // §4.3a, PARAMETER half — capture the author-DECLARED signature while
         // it is still readable, so a BARE clause parameter can be ascribed
         // before the body canonicalizes below.
@@ -12024,18 +11914,34 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
           // overwriting it, and dies with the frame. The clause installation
           // below writes through the scope chain, so the local binding it
           // installs onto has to exist first.
+          const createsFamily =
+            isProgramDeclaration(ce, op1) &&
+            !ce.context.lexicalScope.bindings.has(name);
           declareLocalClauseTarget(ce, name);
           // Same anchor as the canonical handler above — `op1` is the raw
           // name operand it threaded through.
           const origin = statementOrigin(ce, op1);
-          listCollectionsBeforeClause(ce, name, op2, origin);
           defineFunctionClause(ce, name, op2, origin, attributes);
           // The definition has now run, so a later `Declare` statement must
           // not replace it (`CLAUSE_INSTALLED_AHEAD`).
           const installed = ce.lookupDefinition(name);
-          if (installed !== undefined)
+          if (installed !== undefined) {
+            // Generic functions first install when their statement runs.
+            if (createsFamily) programBindings.add(installed);
             setClauseInstalledAhead(ce, installed, undefined);
+          }
         } catch (e) {
+          // A fresh family that failed to install its first clause leaves
+          // the previous program's binding intact. A refusal of a later
+          // clause must keep the successful clauses of this family.
+          const previous = priorProgramDeclaration(op1)?.get(name);
+          const scope = ce.context.lexicalScope;
+          const current = scope.bindings.get(name);
+          if (
+            previous &&
+            (!current || (isValueDef(current) && current.value.storedValue === undefined))
+          )
+            scope.bindings.set(name, previous);
           if (e instanceof RedefinitionError)
             return ce._fn('Error', [ce.string(e.code), ce.string(e.message)]);
           if (e instanceof ClauseDefinitionError)
@@ -13344,7 +13250,7 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
           // An undecided test keeps the list it made (`[x, 1]` from
           // `map(f, [a, 1])`), so that a later evaluation does not list the
           // collection again and run its functions again.
-          return v === value
+          return v === value && !(subject.canonical.isLazyCollection && !v.isLazyCollection)
             ? undefined
             : ce._fn('Conforms', [v, ...protocols]);
         }
@@ -13427,6 +13333,7 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
     Evaluate: {
       description: [
         'Evaluate an expression.',
+        'In scalar polynomial arithmetic, resolve the mathematical letters of a factorization in the current scope. Each request opens one layer.',
         'Inside `Hold` or `IsSame`, insert the value at that position. For example, `IsSame(Evaluate(1 + 1), 2)` is True.',
       ],
       lazy: true,
@@ -13439,36 +13346,65 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         BoxedType.forResult(x.type, context.engine._typeResolver),
       canonical: (ops, { engine: ce }) => {
         const xs = checkArity(ce, ops, 1);
-        // Redundant nesting: evaluating an `Evaluate` or `N` node is exactly
-        // that node's own evaluation, so keep the INNER node (the mirror of
-        // `N`'s collapse, where the outer `N` carries the numericization).
-        if (xs.length === 1) {
-          const h = xs[0].operator;
-          if (h === 'Evaluate' || h === 'N') return xs[0];
-        }
+        // Nested requests can open successive mathematical values.
         return ce._fn('Evaluate', xs);
       },
-      evaluate: ([x], options) => x.evaluate(options),
+      // Under a numeric request, the operand is still evaluated exactly, and
+      // only its value is approximated: `N(Evaluate(Floor(3x)))` rounds no
+      // operand of `Floor`.
+      evaluate: ([x], options) => {
+        // The numeric frame stays suspended while the opened polynomial is
+        // evaluated: that evaluation is exact too.
+        const exact = { ...options, numericApproximation: false };
+        const resume = suspendNumericFrame(options.engine.context.lexicalScope);
+        let value: Expression;
+        try {
+          const operand = x.evaluate(exact);
+          const opened = openPolynomial(operand);
+          value = opened === operand ? operand : opened.evaluate(exact);
+        } finally {
+          resume();
+        }
+        return options.numericApproximation === true ? value.N() : value;
+      },
       // The asynchronous twin: the operand is evaluated with `evaluateAsync`,
       // so that a long operand yields to the event loop and honours the abort
       // signal (GitHub issue #392).
-      evaluateAsync: (
+      evaluateAsync: async (
         [x],
         {
+          engine,
           numericApproximation,
           signal,
           effects,
           _contextStack,
           _precisionWindow,
         }
-      ) =>
-        x.evaluateAsync({
-          numericApproximation,
+      ) => {
+        const opts = {
           signal,
           _effects: effects,
           _contextStack,
           _precisionWindow,
-        }),
+        };
+        const stack = _contextStack ?? engine._evalContextStack;
+        const resume = suspendNumericFrame(stack.at(-1)?.lexicalScope);
+        let value: Expression;
+        try {
+          const operand = await x.evaluateAsync(opts);
+          const opened = engine.withEvaluationContext(opts, () =>
+            openPolynomial(operand)
+          );
+          value =
+            opened === operand ? operand : await opened.evaluateAsync(opts);
+        } finally {
+          resume();
+        }
+        if (numericApproximation !== true) return value;
+        // The approximation runs in the precision window of the request, for
+        // the digits of `N(Evaluate(Pi), 30)`.
+        return numericValueAsync(value, opts);
+      },
     },
 
     // Evaluate an expression at a specific point, potentially symbolically
@@ -13480,7 +13416,9 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         '(f: function, lower: expression, upper: expression?) -> unknown',
       parameters: {
         f: {
-          description: 'The function, or an expression of its free variables.',
+          description:
+            'The function or formula. A formula uses its unknowns first. ' +
+            'When all names have values, eligible names can still be variables.',
           sample: 'x => x^2',
         },
         lower: {
@@ -13513,7 +13451,7 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
       },
       canonical: (ops, { engine: ce }) => {
         if (ops.length === 0) return null;
-        const all = canonicalFunctionLiteral(ops[0]);
+        const all = evaluateAtLiteral(ops[0]);
         if (!all) return null;
         // The bracket `F |_a^b` or `F |_a` of an expression, not of a
         // function literal, with several free variables
@@ -13535,7 +13473,6 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
           isFunction(point, 'Tuple') ? point.nops : 1,
           all
         );
-        if (!fn) return null;
         return ce._fn('EvaluateAt', [fn, ...points]);
       },
       // EvaluateAt(F, a, b) = F(b) - F(a); it is how a definite integral applies
@@ -13572,17 +13509,16 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
           !isSymbol(callee) &&
           !isFunction(callee, 'Function')
         ) {
-          const all = canonicalFunctionLiteral(callee);
+          const all = evaluateAtLiteral(callee);
           if (isFunction(all, 'Function')) {
             if (upper === undefined) pointValue = lower.evaluate();
-            fn =
-              evaluateAtCallee(
-                ce,
-                callee,
-                ops.length - 1,
-                isFunction(pointValue, 'Tuple') ? pointValue.nops : 1,
-                all
-              ) ?? all;
+            fn = evaluateAtCallee(
+              ce,
+              callee,
+              ops.length - 1,
+              isFunction(pointValue, 'Tuple') ? pointValue.nops : 1,
+              all
+            );
           }
         }
         // The callee is applied as `Apply` applies it: a named callee (a user
@@ -14031,7 +13967,7 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
           return ce._fn('Simplify', [expr, ...ops.slice(1)]);
         return ce._fn('Simplify', ops);
       },
-      evaluate: (ops, { engine: ce }) => {
+      evaluate: withNumericResult((ops, { engine: ce }) => {
         const raw = ops[0];
         if (raw === undefined) return undefined;
         // The `Simplify` operator evaluates its argument first, then applies
@@ -14043,7 +13979,7 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         // operand arrives UNBOUND, so `.canonical` first — `.evaluate()` on an
         // unbound expression does not resolve its operator definition.
         return simplifyUnder(ce, raw.canonical.evaluate(), ops[1]);
-      },
+      }),
       // The operand is evaluated with `evaluateAsync`; the simplification
       // that follows is synchronous, in this evaluation's context.
       evaluateAsync: async (ops, options) => {
@@ -14052,13 +13988,14 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         const x = await raw.canonical.evaluateAsync(
           awaitedOperandOptions(options, { numericApproximation: false })
         );
-        return runWithEvaluationEffects(
+        const value = runWithEvaluationEffects(
           options.engine,
           options.effects,
           () => simplifyUnder(options.engine, x, ops[1]),
           options._contextStack,
           options._precisionWindow
         );
+        return numericResultAsync(value, options);
       },
     },
 
@@ -14363,8 +14300,16 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
       canonical: (ops, { engine: ce, scope }) =>
         withWrittenScope(canonicalSolve(ce, ops), scope),
       ...formulaEvaluation(
-        (ops, { engine, expression }) =>
-          solvePrepared(engine, ops, false, expression?.localScope),
+        (ops, options) =>
+          numericResult(
+            solvePrepared(
+              options.engine,
+              ops,
+              false,
+              options.expression?.localScope
+            ),
+            options
+          ),
         undefined,
         { exactInputs: true }
       ),
@@ -14527,7 +14472,8 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         'matrix factor keeps the order of its factors, so it is replaced whole',
         'only.',
         '',
-        'Match the target as written, then evaluate the result. With',
+        'A single name supplies its value. Match a compound target as',
+        'written, then evaluate the result. With',
         '`let k = [h^2, 3h]`, `ReplaceAll(k[2], Rule(h, 2))` gives `3h`.',
         'Use `ReplaceAll(Evaluate(k[2]), Rule(h, 2))` to match the value',
         'of the element and get `6`. Inside the target and the pattern,',
@@ -14535,8 +14481,7 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         'before matching. A variable or computation can supply',
         'a rule or a finite collection of rules.',
       ],
-      // Hold the arguments: the target must not evaluate before substitution,
-      // and the rules carry raw `To`/`Rule` forms.
+      // Preserve the distinction between k and k+0 until preparation.
       lazy: true,
       keywords: ['substitute', 'substitution'],
       // The rule parameter names its type so that a piped target takes the
@@ -14567,20 +14512,27 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
       },
       evaluate: (ops, options) => {
         if (ops.length < 2) return undefined;
-        const target = prepareQuotation(ops[0], options);
+        const target = prepareQuotation(replacementTarget(ops[0]), options);
         if ('error' in target) return target.error;
-        return runOperandSteps(replaceAllSteps(target.value, ops.slice(1)));
+        return numericResult(
+          runOperandSteps(replaceAllSteps(target.value, ops.slice(1))),
+          options
+        );
       },
       evaluateAsync: async (ops, options) => {
         if (ops.length < 2) return undefined;
-        const target = await prepareQuotationAsync(ops[0], options);
+        const target = await prepareQuotationAsync(
+          replacementTarget(ops[0]),
+          options
+        );
         if ('error' in target) return target.error;
-        return options.engine.withEvaluationContext(options, () =>
+        const value = await options.engine.withEvaluationContext(options, () =>
           runOperandStepsAsync(
             replaceAllSteps(target.value, ops.slice(1)),
             options
           )
         );
+        return numericResultAsync(value, options);
       },
     },
 
@@ -14707,11 +14659,8 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         // way.)
         const xs = ops.map((op) => op.canonical);
 
-        // An inner `Evaluate` is subsumed by `N` (`x.N()` already evaluates),
-        // for either arity: keep the OUTER `N` — collapsing to the `Evaluate`
-        // node would drop the numericization.
-        if (isFunction(xs[0], 'Evaluate') && xs[0].nops === 1)
-          xs[0] = xs[0].op1;
+        // An inner `Evaluate` is kept: its operand is evaluated exactly, and
+        // `N` approximates the value.
 
         // Collapse nested `N(N(x))` for the single-arg form. (Not for
         // `N(N(x), p)`: the inner `N` computes at the engine's precision, the
@@ -16550,8 +16499,14 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         // `StringFrom(128287, "default")` is still `"128287"`. A format
         // operand that is not a string also keeps the printed form.
         // (User decision of 2026-09-22.)
-        if (format === undefined && isUnicodeScalarSource(value))
-          fmt = 'unicode-scalars';
+        if (format === undefined) {
+          // The test reads the elements, and the conversion reads them again.
+          const walks = incompleteWalkCount();
+          const source = operandOfOneWalk(value);
+          if (source === undefined) takeBackIncompleteWalks(walks);
+          else value = source;
+          if (isUnicodeScalarSource(value)) fmt = 'unicode-scalars';
+        }
 
         if (fmt === 'default') {
           // A TYPE VALUE converts to its canonical text — the inverse of
@@ -17230,6 +17185,8 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
         'a symbol written as its name, without quotes, and the booleans ' +
         'and the absence markers written `true`, `false`, `nothing` and ' +
         '`missing`, also inside a collection. ' +
+        'Each list or range shows at most its first 100 elements, ' +
+        'followed by `...` if more remain. ' +
         'Evaluates to `Nothing`. On a host without a console, prints ' +
         'nothing. When the host denies console access, evaluates to a ' +
         '`capability-denied` error.',
@@ -17256,7 +17213,7 @@ export const CORE_LIBRARY: SymbolDefinitions[] = [
           numericApproximation === true,
           true
         );
-        console_.log(values.map(valueText).join(' '));
+        console_.log(values.map((x) => valueText(x, true)).join(' '));
         // The result does not depend on the elements of the operands: a text
         // form whose walk missed elements (`Take([m for m in 1..oo if h(m)], 3)`
         // with `h` that has no definition) is written as the call, and the
@@ -17570,7 +17527,9 @@ function inexactResult(
     return lazyInexactElements(
       ce,
       source?.isLazyCollection && source.isIndexedCollection ? source : value,
-      smallCount(value),
+      // A count that a walk with an effect reads is not read here: the
+      // elements are then given by one walk, not by position.
+      impureCountIsReadByWalk(value) ? undefined : smallCount(value),
       digits
     );
   return value;
@@ -17611,6 +17570,8 @@ function lazyInexactElements(
   count: number | undefined,
   digits: number | Expression | undefined
 ): Expression {
+  // `N` rounds the elements itself, with its own digits.
+  xs = withoutRounding(xs);
   const goal =
     digits === undefined
       ? []
@@ -17676,7 +17637,8 @@ function lazyInexactElements(
  * The element of the lazy indexed collection `xs`, as an expression that is
  * not canonical. When `xs` is `Map(f, ys₁, …, ysₖ)`, the element is
  * `Apply(f, e₁, …, eₖ)`, where `eᵢ` is the element of `ysᵢ` (also a `Map`).
- * The element of any other collection `ys` (a source) is `source(ys)`.
+ * The element of any other collection `ys` (a source), and of a `Map` over a
+ * filter (`readsExactElements()`), is `source(ys)`.
  *
  * The function `f` is applied in the body of `N`, and not read through
  * `At(Map(f, ys), i)`: the `.N()` method of a lazy `Map` makes its function
@@ -17696,7 +17658,7 @@ function elementOf(
   xs: Expression,
   source: (ys: Expression) => Expression
 ): Expression {
-  if (isFunction(xs, 'Map') && xs.nops >= 2) {
+  if (isFunction(xs, 'Map') && xs.nops >= 2 && !readsExactElements(xs)) {
     const fn = xs.op1;
     if (isSymbol(fn) || isFunction(fn, 'Function')) {
       const applied = withApproximatedInferredParams(ce, fn);
@@ -17710,10 +17672,18 @@ function elementOf(
   return source(xs);
 }
 
+/** Whether the function of the `Map` `xs` reads the exact elements of a filter
+ * or of a comprehension. The element of such a `Map` is read with `At`: the
+ * argument `At(filter, i)` of an `Apply` would be rounded, and a function such
+ * as `Numerator` needs the exact element. */
+function readsExactElements(xs: Expression & FunctionInterface): boolean {
+  return xs.ops.slice(1).some(givesExactElements);
+}
+
 /** Add to `sources` the sources of `xs` (see `elementOf()`), in the order of
  * `elementOf()`, and return `sources`. */
 function sourcesOf(xs: Expression, sources: Expression[]): Expression[] {
-  if (isFunction(xs, 'Map') && xs.nops >= 2) {
+  if (isFunction(xs, 'Map') && xs.nops >= 2 && !readsExactElements(xs)) {
     const fn = xs.op1;
     if (isSymbol(fn) || isFunction(fn, 'Function')) {
       for (const ys of xs.ops.slice(1)) sourcesOf(ys, sources);
@@ -18904,6 +18874,14 @@ function* readRule(x: Expression): OperandSteps<Expression> {
   return value;
 }
 
+/** Read a written name exactly as an explicit insertion. Decide before
+ * canonicalization or splicing, either of which could produce a name. */
+function replacementTarget(input: Expression): Expression {
+  return isSymbol(input)
+    ? libraryFunction<Expression>(input.engine, 'Evaluate', [input])
+    : input;
+}
+
 /** Gather providers in order, then match once and evaluate the result.
  * The target has already been prepared in the caller's scope. */
 function* replaceAllSteps(
@@ -18984,7 +18962,10 @@ function* replaceAllSteps(
 }
 
 /** The options of `replace()` for the whole expression of a `ReplaceAll`. */
-const REPLACE_PART: InternalReplaceOptions = { once: true };
+const REPLACE_PART: InternalReplaceOptions = {
+  once: true,
+  renameCapturingBinders: true,
+};
 
 /** The options of `replace()` for the operands of `expr`, where `options` are
  * those of `expr`. The replacement of an operand of a lazy operator is left as
@@ -19539,6 +19520,34 @@ function asyncWindowNeedsReference(
   return global < MACHINE_FLOAT_DIGITS || mayReadFixedFloat(source);
 }
 
+/** `source.N()` as an asynchronous evaluation with `options`. A symbol has a
+ * route of its own: its `N()` resolves the names of its value. */
+function numericValueAsync(
+  source: Expression,
+  options: Parameters<Expression['evaluateAsync']>[0]
+): Promise<Expression> {
+  const numericOptions = { ...options, numericApproximation: true };
+  return isSymbol(source)
+    ? (
+        source as typeof source & {
+          _NAsync(
+            options: Parameters<Expression['evaluateAsync']>[0]
+          ): Promise<Expression>;
+        }
+      )._NAsync(numericOptions)
+    : source.evaluateAsync(numericOptions);
+}
+
+/** The asynchronous twin of `numericResult()`. */
+async function numericResultAsync(
+  result: Expression | undefined,
+  options: EvaluateHandlerOptions
+): Promise<Expression | undefined> {
+  return needsNumericResult(result, options)
+    ? numericValueAsync(result, awaitedOperandOptions(options))
+    : result;
+}
+
 /**
  * The asynchronous twin of `evaluateN()`: the operand is evaluated with
  * `evaluateAsync({ numericApproximation: true })`, so that a long operand
@@ -19625,15 +19634,7 @@ async function evaluateNAsync(
       _effects: effects,
       _precisionWindow: window,
     };
-    return isSymbol(source)
-      ? (
-          source as typeof source & {
-            _NAsync(
-              options: Parameters<Expression['evaluateAsync']>[0]
-            ): Promise<Expression>;
-          }
-        )._NAsync(numericOptions)
-      : source.evaluateAsync(numericOptions);
+    return numericValueAsync(source, numericOptions);
   };
   // The exact value of `source`, computed inside `window` (the synchronous
   // route evaluates it inside its window too).
@@ -20313,8 +20314,6 @@ function* assignSteps(
     if (failed !== undefined) return failed;
   }
   val = listCollectionsBeforeAssignment(ce, symbolName, val);
-  // Read before the write: `x := x − 10` computes from the entry of `x`.
-  const exactSource = assignedExactSource(ce, symbolName, op2, val);
   // A violated definition-annotation contract (an explicit effect
   // annotation the body's inferred effects do not fit) is not installed
   // and surfaces as an `incompatible-type` error VALUE — the same shape
@@ -20351,14 +20350,6 @@ function* assignSteps(
       }
       ce._setSymbolValue(symbolName, val);
     } else ce.assign(symbolName, val);
-    // Recorded only when the activation holds the written value, as for
-    // `Declare`: the entry stands for the value it is bound to.
-    if (exactSource !== undefined && exactSource.def.value === val)
-      setExactValueSource(
-        exactSource.def,
-        ce.context.lexicalScope,
-        exactSource.source
-      );
   } catch (e) {
     if (isEffectContractError(e)) return effectContractErrorValue(ce, e);
     if (isTypeCompatibilityError(e)) return refusedValueError(ce, e, val);
@@ -20368,38 +20359,6 @@ function* assignSteps(
     throw e;
   }
   return val;
-}
-
-/**
- * The exact expression behind the float `val` that an assignment writes to
- * the parameter or local `name` of a running user function, with the
- * definition of `name`, or `undefined`.
- *
- * A jump near its point re-reads the exact source that the activation
- * records for a parameter or a local (`exact-argument-source.ts`). An
- * assignment replaces the value, and the entry of the old value no longer
- * stands for it. When the written expression `value` computes from
- * recorded entries (`exactSourceOfComputed`), its exact source is recorded
- * for the new value: with `x := x − 10` in the body, `Floor(x)` near the
- * jump reads the argument minus 10, not the float of it. Read before the
- * write, which changes the entry of `x`.
- */
-function assignedExactSource(
-  ce: ComputeEngine,
-  name: string,
-  value: Expression,
-  val: Expression
-): { def: BoxedValueDefinition; source: Expression } | undefined {
-  if (!isNumber(val) || val.isExact) return undefined;
-  const def = ce.lookupDefinition(name);
-  if (
-    def === undefined ||
-    !isValueDef(def) ||
-    activationRecordOf(def.value, ce.context.lexicalScope) === undefined
-  )
-    return undefined;
-  const source = exactSourceOfComputed(ce, value);
-  return source === undefined ? undefined : { def: def.value, source };
 }
 
 /**
@@ -20938,7 +20897,6 @@ function* declareSteps(
       })
     )
       return;
-    const restored: string[] = [];
     for (const [name, binding] of previous) {
       if (binding === undefined) {
         // The scope gets no binding of the name, but the reads of the
@@ -20951,14 +20909,9 @@ function* declareSteps(
         ce.context.lexicalScope.bindings.delete(name);
       } else {
         ce.context.lexicalScope.bindings.set(name, binding);
-        restored.push(name);
       }
       forgetConstantDeclaration(ce, name, ce.context.lexicalScope);
     }
-    // A user function that reads a restored name gets back the result type
-    // that the earlier binding gives (`rederiveReadersOfRedeclared()`).
-    if (restored.length > 0)
-      rederiveReadersOfRedeclared(ce, restored, ce.context.lexicalScope);
   };
   try {
     const result = yield* declareValueSteps(ce, ops, () => {
@@ -21095,8 +21048,6 @@ function* declareValueSteps(
   // narrowed character IS the declared value, so it replaces the
   // evaluation of the operand rather than being applied after it.
   let value: Expression | undefined;
-  // Read while the binding of a previous run is hidden, as the value is.
-  let valueExactSource: Expression | undefined;
   try {
     // A lazy collection that reads a variable is stored as the list
     // of its elements (`assignedValue`).
@@ -21108,13 +21059,6 @@ function* declareValueSteps(
             code: valueSource,
           })
         : undefined);
-    if (
-      value !== undefined &&
-      isNumber(value) &&
-      !value.isExact &&
-      isSymbol(ops[0])
-    )
-      valueExactSource = exactSourceOfComputed(ce, valueSource!);
   } finally {
     for (const [symbolName, def] of hiddenStatementBindings) {
       currentScopeBindings.set(symbolName, def);
@@ -21175,7 +21119,6 @@ function* declareValueSteps(
         activationRecordOf(existing.value, currentScope) !== undefined)
     ) {
       const local = existing.value;
-      listCollectionsOfReplacedFunction(ce, currentScope, symbolName);
       if (hasType) {
         const before = effectsContractStateOf(local);
         local.effectsDeclared = effectsDeclared;
@@ -21647,14 +21590,6 @@ function* declareValueSteps(
     if (isTypeCompatibilityError(e))
       return refusedValueError(ce, e, value, ops[0]);
     throw e;
-  }
-  // The exact source of a float initial value computed from recorded
-  // entries, for a local of a running user function, as `Assign` records
-  // it (`assignedExactSource`): `y := x` stands for the argument of `x`.
-  if (valueExactSource !== undefined) {
-    const def = ce.lookupDefinition(symbolName);
-    if (def !== undefined && isValueDef(def) && def.value.value === value)
-      setExactValueSource(def.value, ce.context.lexicalScope, valueExactSource);
   }
   didDeclare?.();
   return hasValue ? value : ce.Nothing;

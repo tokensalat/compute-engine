@@ -46,7 +46,11 @@ import type {
   Scope,
 } from './global-types.js';
 
-import { isFunction, isSymbol } from './boxed-expression/type-guards.js';
+import {
+  isDictionary,
+  isFunction,
+  isSymbol,
+} from './boxed-expression/type-guards.js';
 import { _BoxedOperatorDefinition } from './boxed-expression/boxed-operator-definition.js';
 import { signatureMapsEveryPositionToCells } from './boxed-expression/callback-broadcast-admission.js';
 import {
@@ -91,7 +95,7 @@ import {
   apply,
   exactArgumentSources,
   lookup,
-  recordsWrittenArguments,
+  OPERATORS_WITH_POINT,
   withVariableValues,
   type ApplyOptions,
 } from './function-utils.js';
@@ -1829,6 +1833,20 @@ function holdsOtherVariable(
   return found;
 }
 
+/** True when `value` holds a function that is not the formula of a calculus
+ * operator or the function that `EvaluateAt` applies. */
+function holdsFunctionValue(value: Expression): boolean {
+  if (isDictionary(value)) return value.values.some(holdsFunctionValue);
+  if (!isFunction(value)) return false;
+  if (value.operator === 'Function') return true;
+  if (
+    value.operator === 'EvaluateAt' ||
+    OPERATORS_WITH_POINT.includes(value.operator)
+  )
+    return false;
+  return value.ops.some(holdsFunctionValue);
+}
+
 /** Record the variables that the call `call` binds before its body runs
  * (`beginCallVariables()`). Must run in the frame of the call. */
 function enterBindScope(
@@ -1892,13 +1910,18 @@ function leavingBindScope(
     value: Expression;
   }[] = [];
   const meanings = new Map<object, Expression>();
+  // An operator with no closed form left in the value has its point at the value
+  // of an index or of a local too. A function reads a local when it is applied.
+  const isAtLocals =
+    value.has(OPERATORS_WITH_POINT) && !holdsFunctionValue(value);
   for (const variable of callVariables(
     ce,
     activation,
     call.localScope.bindings
   )) {
     const { name, definition, assigned, held, outer } = variable;
-    const value = assigned ?? held;
+    const local = isAtLocals && !isSymbol(outer, name) ? outer : undefined;
+    const value = assigned ?? held ?? local;
     if (value !== undefined) parameters.push({ name, definition, value });
     meanings.set(definition, assigned ?? outer);
   }
@@ -2132,11 +2155,11 @@ function selectClause(
         ) as FunctionSignature)
       : clauses[0].signature;
     // Under `.N()`, the written operands of the parameters that are not held
-    // are recorded behind their activations, as for a function with no held
+    // are the exact sources of the call, as for a function with no held
     // parameter (`exactSources` in boxed-operator-definition.ts), so that a
     // jump in the body reads the exact value of its operand: with
     // `f(hold e, x: real) = Floor(x)`, `f(0, (25! − 1)/24!).N()` is 24, not
-    // the 25 of the float. A held operand is not recorded: it is bound as
+    // the 25 of the float. A held operand has no source: it is bound as
     // written, and the caller does not evaluate it, so it is not one of the
     // arguments whose effects `exactArgumentSources()` weighs. A rest
     // parameter's flag is the last one.
@@ -2147,7 +2170,7 @@ function selectClause(
       written !== undefined &&
       isFunction(written) &&
       written.nops === ops.length &&
-      recordsWrittenArguments(ce, options.numericApproximation)
+      options.numericApproximation === true
     ) {
       const isHeld = (i: number) => hold[Math.min(i, hold.length - 1)];
       const recorded = exactArgumentSources(

@@ -292,7 +292,7 @@ const SITE_RULES: SiteRule[] = [
   R('library/type-handlers\\.ts', 'measurementType', 'the type of a `Measurement` call: the type of its nominal', 'removed: the head is typed `measurement` (section 6)'),
 
   // relational-operator.ts
-  R('library/relational-operator\\.ts', 'quantityCompare|CHAIN_PAIR_IS_FALSE\\..*|decideEqual|decideNotEqual|decideLess|decideLessEqual|RELOP_LIBRARY\\.IdenticallyEqual\\.evaluate', 'the relational operators order two quantities, or a quantity and a number', '`compare` and `eq` of the quantity kind (4.4)'),
+  R('library/relational-operator\\.ts', 'quantityCompare|CHAIN_PAIR_IS_FALSE\\..*|decideEqual|decideNotEqual|decideOrdered|orderedPair|RELOP_LIBRARY\\.IdenticallyEqual\\.evaluate', 'the relational operators order two quantities, or a quantity and a number', '`compare` and `eq` of the quantity kind (4.4)'),
   R('library/relational-operator\\.ts', 'evaluateChainOperands(\\.ops|\\.stop)?|evaluateChainOperandsAsync', 'the relational operators replace each measurement operand by its nominal', '`compare` of the measurement kind (by nominal)'),
   R('library/relational-operator\\.ts', 'exactPairAtNearTie|exactQuantityPair|exactQuantityNumberPair|exactQuantityOf', 'near a tie under `.N()`, the exact magnitudes of two quantities decide', '`compare` of the quantity kind, reading `KindOperand.exact()`'),
   R('library/relational-operator\\.ts', 'nonRealKind', 'decides whether a value is a pole or non-real, reading the nominal of a numericized measurement', '`compare` (a kind value is not a non-real number; the kind decides)'),
@@ -307,7 +307,7 @@ const SITE_RULES: SiteRule[] = [
   // Other evaluation sites
   R('boxed-expression/boxed-function\\.ts', 'BoxedFunction\\._measurementNominal', '`re`, `im`, `bignumRe`, `bignumIm` of a measurement read its nominal', 'removed: a kind value answers `NaN`/`undefined` to the numeric queries (4.3); see "Decisions needed"'),
   R('library/collections\\.ts', 'withExactFoldFallback|withExactFoldFallbackAsync|machineStep', 'a fold under `.N()` keeps a measurement; a measurement is not machine-foldable', 'generic: a kind value (by the registry) is kept and not machine-folded; not a hook'),
-  R('library/calculus\\.ts', 'measurementFromParts', 'numeric integration returns its result as a `Measurement`', 'stays: constructs a value, not kind behavior', false),
+  R('library/integrate\\.ts', 'measurementFromParts', 'numeric integration returns its result as a `Measurement`', 'stays: constructs a value, not kind behavior', false),
   R('library/library\\.ts', 'constantQuantity|STANDARD_LIBRARIES\\..*', 'the physical constants are built as quantities', 'stays: constructs values', false),
   R('library/trigonometry\\.ts', '<import>', 'imports of the measurement helpers', 'removed with the branches'),
   R('library/trigonometry\\.ts', 'TRIGONOMETRY_LIBRARY\\.(Arctan|Arctan2)\\.evaluate', 'measurement branches of `Arctan`, `Arctan2`', '`apply` at `Arctan`, `Arctan2`'),

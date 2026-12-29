@@ -11,8 +11,9 @@ engine operators remain the semantic source of truth.
 An infix arrow at the root of a pipe stage or directly in its list lowers
 to a qualified `Rule` call. This keeps the pattern held even when the scope
 binds `Rule`. An explicit call follows ordinary name resolution.
-A known rule stage lowers to `ReplaceAll` before evaluation. Wrap a symbol
-or a preceding pipe in `Evaluate` and keep every other target as written.
+A known rule stage lowers to `ReplaceAll` before evaluation. A whole name
+supplies its value in both forms. Wrap that name or a preceding pipe in
+`Evaluate` when lowering a stage. Keep every other target as written.
 Use the declared result of a stage producer before narrowing its body.
 A dynamic stage reads its input first and uses the resulting value as the
 prepared target if the stage returns rules. Both paths use the same ordered
@@ -168,8 +169,9 @@ source order, before the statements that run. A function between two clauses of
 a function that it calls is canonicalized again when every function statement is
 installed, so that the call is checked against all the clauses; so is a later
 function that calls it (`callersBetweenClauses()`,
-`library/control-structures.ts`). A function that an earlier program defined in
-the engine counts as a clause before the program. A body that has no error and
+`library/control-structures.ts`). A new declaration starts a fresh family.
+Earlier callers keep the family they used, as described in
+[Program bindings](SCOPING-MODEL.md#program-bindings). A body that has no error and
 that calls a function defined later is not canonicalized again (CE-4132).
 
 ## Pattern matching

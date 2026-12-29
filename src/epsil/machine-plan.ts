@@ -4,7 +4,7 @@ import { planDerivatives } from './machine-derivative.js';
 import { COLLECTION_SHAPE_TYPE } from '../common/type/primitive.js';
 import { kernelFacts, type KernelShape } from './machine-kernels.js';
 import { machineErrors } from './machine-errors.js';
-import { initializer, machineFacts } from './machine-facts.js';
+import { initializer, isRewrittenAs, machineFacts } from './machine-facts.js';
 import { functionResult, isPointElementType } from '../common/type/utils.js';
 import { derivativeValueShape } from '../compute-engine/library/calculus.js';
 import { typeToString } from '../common/type/serialize.js';
@@ -20,7 +20,7 @@ import { standardListProviders } from '../compute-engine/compilation/javascript-
 import type { ScalarCatalog } from './machine-catalog.js';
 import { planPipes } from './machine-pipes.js';
 import { machineEffects } from './machine-effects.js';
-import { planPreviews } from './machine-previews.js';
+import { effectInputs } from './machine-effect-inputs.js';
 import { checkViewEffects } from './machine-view-effects.js';
 import { planServices } from './machine-services.js';
 import type { Expression } from '../compute-engine.js';
@@ -30,7 +30,6 @@ import {
   isNumber,
   isSymbol,
 } from '../compute-engine/boxed-expression/type-guards.js';
-import { isMatrixTyped } from '../compute-engine/boxed-expression/arithmetic-power.js';
 import { isCollectionShaped } from '../compute-engine/collection-utils.js';
 import { isLibraryOperator } from '../compute-engine/library-shadowing.js';
 import { isLiteralParamName } from '../math-json/symbols.js';
@@ -97,11 +96,13 @@ type Sites = {
   projections: Set<Node>;
   frameReads: Set<Node>;
   checked: Map<Node, Expression>;
+  /** The canonical form of a call when it has another operator: the sum of a
+   * subtraction, and the product of a quotient such as `xs * 3 / 2`. */
+  rewritten: Map<Node, Expression>;
   scalar: Set<Node>;
-  chains: Map<Node, { reverse: boolean; broadcast: boolean; eager: boolean }>;
+  chains: Map<Node, { broadcast: boolean; eager: boolean }>;
   chainScalars: Set<Node>;
-  evaluation: Map<Node, 'forward' | 'reverse'>;
-  products: Set<Node>;
+  reversedArithmetic: Set<Node>;
   origins: Map<readonly number[], Node>;
 };
 
@@ -151,24 +152,24 @@ function stableOperand(n: Node, x: Expression, sites: Sites) {
   return stableSource(n, sites) && stableArithmetic(x, sites);
 }
 
-// The engine reverses a descending chain as a whole. Its first
-// comparison determines which remaining operands are evaluated.
+// Canonicalization may turn a pure descending chain into an ascending
+// one. Match its types to the source terms. Evaluation follows the source.
 function checkChain(raw: Node, node: Expression, sites: Sites) {
   if (!isFunction(node)) return;
   const head = operator(raw);
-  const reverse = head === 'Greater' || head === 'GreaterEqual';
-  const canonical =
-    head === 'Greater' ? 'Less' : head === 'GreaterEqual' ? 'LessEqual' : head;
-  const args = [...operands(raw)];
-  if (reverse) args.reverse();
+  const normalized =
+    (head === 'Greater' && node.operator === 'Less') ||
+    (head === 'GreaterEqual' && node.operator === 'LessEqual');
+  const args = operands(raw);
+  const checked = normalized ? [...node.ops].reverse() : node.ops;
   if (
-    node.operator !== canonical ||
+    (head !== node.operator && !normalized) ||
     node.nops !== args.length ||
     args.some(
       (a, i) =>
         operator(a) === 'Spread' ||
         (!node.isPure &&
-          origin(node.ops[i], sites) !== a &&
+          origin(checked[i], sites) !== a &&
           machineValue(a) === null)
     )
   )
@@ -185,7 +186,7 @@ function checkChain(raw: Node, node: Expression, sites: Sites) {
   if (equality && eager)
     throw new UnsupportedProgram(raw, 'Expected a scalar equality chain.');
   let broadcast = eager;
-  for (const [i, x] of node.ops.entries()) {
+  for (const [i, x] of checked.entries()) {
     if (!equality && x.type.matches('boolean'))
       throw new UnsupportedProgram(
         args[i],
@@ -202,7 +203,7 @@ function checkChain(raw: Node, node: Expression, sites: Sites) {
     if (equality || (!eager && i >= 2)) sites.chainScalars.add(args[i]);
     else broadcast = true;
   }
-  sites.chains.set(raw, { reverse, broadcast, eager });
+  sites.chains.set(raw, { broadcast, eager });
 }
 
 // Inspect types before erasure. A scalar short circuit would lose the
@@ -233,8 +234,6 @@ function checkOperation(
       operands(raw).every((a) => symbol(a) || machineValue(a) !== null)
     )
       sites.chains.set(raw, {
-        reverse:
-          node.operator === 'Greater' || node.operator === 'GreaterEqual',
         broadcast: true,
         eager: true,
       });
@@ -251,6 +250,13 @@ function checkOperation(
     )
       return checkOperation(node.op1, statement, sites, raw);
     if (raw && operator(raw) === node.operator) sites.checked.set(raw, node);
+    else if (
+      raw &&
+      isRewrittenAs(operator(raw), node.operator) &&
+      isLibraryOperator(node) &&
+      !sites.rewritten.has(raw)
+    )
+      sites.rewritten.set(raw, node);
     // A negated equality with pure middle terms canonicalizes to And. With
     // scalar leaves there is no intervening effect or hidden call.
     if (
@@ -269,7 +275,6 @@ function checkOperation(
       ) {
         for (const a of args) if (symbol(a)) sites.chainScalars.add(a);
         sites.chains.set(raw, {
-          reverse: false,
           broadcast: false,
           eager: false,
         });
@@ -309,12 +314,13 @@ function checkOperation(
         const args = operands(raw);
         const ordered = node.ops.map((x) => origin(x, sites));
         if (
+          !relation &&
           args.length === 2 &&
           ordered.length === 2 &&
           ordered[0] === args[1] &&
           ordered[1] === args[0]
         ) {
-          sites.evaluation.set(raw, 'reverse');
+          sites.reversedArithmetic.add(raw);
         } else {
           const leaves: Node[] = [];
           function flatten(n: Node) {
@@ -384,7 +390,6 @@ function checkOperation(
               raw,
               'Cannot prove operand evaluation order.'
             );
-          sites.evaluation.set(raw, 'forward');
         }
       }
     }
@@ -403,38 +408,6 @@ function checkOperation(
         }
         break;
       }
-      case 'MatrixPower':
-      case 'Multiply':
-        if (!isLibraryOperator(node)) break;
-        if (node.operator === 'MatrixPower') {
-          // Power can canonicalize to MatrixPower. The source Power still
-          // uses broadcasting and loses the exponent's exactness at runtime.
-          if (!raw || operator(raw) !== 'MatrixPower')
-            throw new UnsupportedProgram(
-              statement,
-              'Cannot lower matrix powers.'
-            );
-          break;
-        }
-        if (
-          node.ops.filter(isCollectionShaped).length > 1 &&
-          node.ops.some((x) => isMatrixTyped(x) || x.type.matches('list<list>'))
-        ) {
-          // Only dynamic products with a surviving source operation can
-          // use the rank-dispatched kernels. Leave literal folding alone.
-          if (
-            !raw ||
-            operator(raw) !== 'Multiply' ||
-            operands(raw).length !== 2 ||
-            operands(raw).every((n) => operator(n) === 'List')
-          )
-            throw new UnsupportedProgram(
-              statement,
-              'Cannot identify a dynamic matrix product.'
-            );
-          sites.products.add(raw);
-        }
-        break;
     }
   }
   for (const child of node.ops) checkOperation(child, statement, sites);
@@ -606,11 +579,11 @@ export function verifyMachinePlan(
     projections: new Set(),
     frameReads: new Set(),
     checked: new Map(),
+    rewritten: new Map(),
     scalar: new Set(),
     chains: new Map(),
     chainScalars: new Set(),
-    evaluation: new Map(),
-    products: new Set(),
+    reversedArithmetic: new Set(),
     origins: new Map(),
   };
   const occurrences = new Map(resolution.sites.map((s) => [s.start, s]));
@@ -634,7 +607,7 @@ export function verifyMachinePlan(
   const uses: [Node, number][] = [];
   const propositions = new Set<number>();
   let symbolic = false;
-  const replacements: Node[] = [];
+  let hasReplacement = false;
   const syntax = new Map<Node, Node>();
   const fanout = new Map<Node, [Node, Node][]>();
   const selectors = new Set<Node>();
@@ -752,12 +725,11 @@ export function verifyMachinePlan(
       )
         standard.set(n, name);
     }
-    if (head === 'ReplaceAll') replacements.push(n);
+    if (head === 'ReplaceAll') hasReplacement = true;
     // Keep just the sites that can observe syntax, with their lexical
     // owners. Check direct held calls after collecting all references.
     if (
-      ['Hold', 'IsSame', 'Assume', 'ReplaceAll', 'FixedPoint'].includes(head) ||
-      (head === 'Rule' && operands(n).length === 3) ||
+      ['Hold', 'IsSame', 'Assume', 'ReplaceAll', 'FixedPoint', 'Rule', 'Factor'].includes(head) ||
       (head === 'DefineFunction' && operands(n).length > 2) ||
       (head === 'Declare' && stringValue(operands(n)[1])?.includes('->'))
     )
@@ -866,6 +838,11 @@ export function verifyMachinePlan(
       key(n, operation) === operation
     )
       symbolic = true;
+    // A join takes a character as one element and splices a string. The type
+    // of an operand does not tell them apart: the type of a parameter with no
+    // written type comes from the body of its function.
+    if (operation === 'Join' && key(n, operation) === operation)
+      distinguishCharacters = true;
     if (
       ['ForAll', 'Exists', 'ExistsUnique', 'NotForAll', 'NotExists'].includes(
         head
@@ -887,7 +864,7 @@ export function verifyMachinePlan(
   // parallel expression is outside the lexical scope of WithRandomSeed.
   if (parallel && seeded)
     fail(parallel, 'Parallel random frames are unavailable.');
-  const needsShapes = hasSolver || replacements.length > 0;
+  const needsShapes = hasSolver || hasReplacement;
   const declarations = new Map<number, KernelShape>();
   function collectionAnnotation(annotation: string) {
     // A method's Self or a local type parameter may only resolve inside
@@ -1372,7 +1349,7 @@ export function verifyMachinePlan(
     engine: program.engine,
     scalar,
     listProviders,
-    evaluation: sites.evaluation,
+    reversedArithmetic: sites.reversedArithmetic,
     checked: sites.checked,
     integerExponent: kernels.integerExpression,
     kernels,
@@ -1400,16 +1377,14 @@ export function verifyMachinePlan(
       return undefined;
     }
   }
-  const previews = planPreviews({
+  const inputs = effectInputs({
     facts,
     bindings,
     pipes,
     checked: sites.checked,
+    rewritten: sites.rewritten,
     origins: sites.origins,
     layouts,
-    methods,
-    writtenType,
-    prints: logSites.keys(),
   });
   const errors = machineErrors(statements, facts, bindings, layouts);
   checkViewEffects({
@@ -1418,7 +1393,7 @@ export function verifyMachinePlan(
     bindings,
     layouts,
     pipes,
-    received: previews.received,
+    received: inputs.received,
     errors,
     effects: machineEffects({
       facts,
@@ -1426,8 +1401,8 @@ export function verifyMachinePlan(
       layouts,
       methods,
       getters,
-      received: previews.received,
-      isScalar: previews.isScalar,
+      received: inputs.received,
+      isScalar: inputs.isScalar,
       writtenType,
       seeded,
     }),
@@ -1443,19 +1418,23 @@ export function verifyMachinePlan(
     kernels,
     analytic: planDerivatives(kernels, layouts),
     formulas: planFormulas(
-      replacements,
       statements,
       kernels,
       layouts,
       program.engine,
-      rewritePlan(syntax, statements.at(-1)!, kernels)
+      rewritePlan(
+        syntax,
+        statements.at(-1)!,
+        kernels,
+        sites.scalar,
+        program.engine
+      )
     ),
     layouts,
     erased,
     predicates,
     distinguishCharacters,
     logSites,
-    previews,
     propositions,
     symbolic: symbolic || propositions.size > 0,
     rationals,

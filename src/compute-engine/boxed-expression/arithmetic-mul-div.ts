@@ -15,6 +15,8 @@ import {
   elementFloatMask,
   isMatrixProductOfValues,
   isTensorValue,
+  holdsCollectionWithoutElements,
+  isCollectionWithoutElements,
   isLazyCollectionOfUnknownElements,
   absentCellsAsNaN,
   isNumericVectorSource,
@@ -24,12 +26,14 @@ import {
   numericCollectionAsList,
   tensorShape,
   packTensor,
+  readsPossibleList,
   tensorCellExpression,
 } from './tensor-view.js';
 import {
   computeWithCallCells,
   hasCellsOfUnknownRank,
   hasRowsWithoutValue,
+  isMatrixProductWithoutElements,
   rankWaitsForSymbol,
 } from './call-cells.js';
 import { machineNumberOf, isExactNonInteger } from './machine-number.js';
@@ -89,6 +93,7 @@ import {
   isTupleWithListCoordinate,
   isAbsentScalarTerm,
   isCollectionShaped,
+  isListValued,
   isTupleShapedType,
   MAX_SIZE_EAGER_COLLECTION,
 } from '../collection-utils.js';
@@ -130,6 +135,8 @@ import {
 } from './arithmetic-power.js';
 import {
   mayBeElementwiseMatrixQuotient,
+  keepProductGroup,
+  matrixProductFactors,
   mayBeMatrixPowerBase,
   mayBeMatrixProduct,
   mayBeMatrixValued,
@@ -542,7 +549,7 @@ export class Product {
       // -1 of a quotient) is not a power. It is split, unless `p·q` is
       // already a term: `(g(x)·h(x))^2/(g(x)·h(x))` is `g(x)·h(x)`.
       if (!isOne(e) && mayBeMatrixProduct(term.ops)) {
-        const factors = term.ops.filter(mayBeTensorProductOperand);
+        const factors = matrixProductFactors(term.ops);
         const product =
           factors.length === term.ops.length
             ? term
@@ -1557,11 +1564,14 @@ export class Product {
     return xs;
   }
 
-  asExpression(
-    options: { numericApproximation: boolean } = { numericApproximation: false }
-  ): Expression {
+  /**
+   * The product when its coefficient is 0, infinite or `NaN`; `undefined` for
+   * another coefficient. A `NaN` coefficient gives `NaN` whatever the terms are.
+   */
+  private withSpecialCoefficient(
+    mode: 'numeric' | 'expression'
+  ): Expression | undefined {
     const ce = this.engine;
-
     const coef = this.coefficient;
     if (coef.isNaN) return ce.NaN;
     if (coef.isZero) {
@@ -1580,7 +1590,7 @@ export class Product {
       // the real error.
       const error = this.terms.find((t) => t.term.operator === 'Error');
       if (error !== undefined) return error.term;
-      const pending = this.zeroTimesUnresolvedPoint();
+      const pending = this.zeroTimesPoint();
       if (pending !== undefined) return pending;
       const nonNumeric = this.terms.find((t) =>
         t.term.type.isDisjointFrom(PRODUCT_OPERAND_TYPE)
@@ -1607,9 +1617,7 @@ export class Product {
       // indeterminate form `0 · ∞ = NaN`; an unknown sign must stay symbolic
       // (do NOT collapse `x · ∞` to `∞`, which is wrong for `x < 0` or `x = 0`).
       this.coefficient = ce._numericValue(1);
-      const grouped = this.groupedByDegrees({
-        mode: options.numericApproximation ? 'numeric' : 'expression',
-      });
+      const grouped = this.groupedByDegrees({ mode });
       this.coefficient = coef;
       if (grouped === null) return ce.NaN;
       const rest = termsAsExpression(ce, this._matrixContext, grouped);
@@ -1621,6 +1629,19 @@ export class Product {
           : ce.PositiveInfinity;
       return libraryFn(ce, 'Multiply', [infinity, rest]);
     }
+    return undefined;
+  }
+
+  asExpression(
+    options: { numericApproximation: boolean } = { numericApproximation: false }
+  ): Expression {
+    const ce = this.engine;
+
+    const coef = this.coefficient;
+    const special = this.withSpecialCoefficient(
+      options.numericApproximation ? 'numeric' : 'expression'
+    );
+    if (special !== undefined) return special;
 
     // If the coef is -1, temporarily set it to 1 (only an exact -1: a float
     // -1 is kept as a coefficient, as any other float coefficient is)
@@ -1720,22 +1741,17 @@ export class Product {
 
   /**
    * The product with a zero coefficient, kept as written, when a term is a
-   * point and another term has no value yet and can hold a list or a point
-   * (`hasUnresolvedTupleCofactor()`); `undefined` otherwise. With `X: any`,
-   * `0·(1, 2)·X` is `(0, 0)` once `X := 3` and the
-   * `no-product-between-points` error once `X := (3, 4)`. The point is not
-   * a number, so the zero coefficient made the `incompatible-type` error
-   * below, which stayed after the assignment. A point must have the
-   * exponent 1: a power of a point is not a product of this kind. Another
+   * point; `undefined` otherwise. Its value is a point of zeros, and an error
+   * when another term is a point too: with `X: any`, `0·(1, 2)·X` is `(0, 0)`
+   * once `X := 3`, and the `no-product-between-points` error once
+   * `X := (3, 4)`. A power of a point is not a product of this kind. Another
    * term keeps its exponent (`0·(1, 2)·X·t²`).
    */
-  private zeroTimesUnresolvedPoint(): Expression | undefined {
-    const pointTerms = this.terms.filter((t) => isTuple(t.term));
-    if (
-      pointTerms.length === 0 ||
-      pointTerms.some((t) => !isOne(t.exponent)) ||
-      !hasUnresolvedTupleCofactor(this.terms.map((t) => t.term))
-    )
+  private zeroTimesPoint(): Expression | undefined {
+    const points = this.terms.filter((t) =>
+      isTupleShapedType(t.term.type.type)
+    );
+    if (points.length === 0 || points.some((t) => !isOne(t.exponent)))
       return undefined;
     const ce = this.engine;
     const coef = this.coefficient;
@@ -1755,46 +1771,8 @@ export class Product {
   asNumeratorDenominator(): [Expression, Expression] {
     const ce = this.engine;
     const coef = this.coefficient;
-    // A NaN coefficient absorbs the whole product, as in `asExpression()`.
-    // `mul()` stops accumulating once it sees a NaN operand but leaves the
-    // terms pushed BEFORE it in place, so without this guard a product such
-    // as `(x + 1) · NaN` came back as an inert `NaN * (x + 1)` — which does
-    // not even report `isNaN`, since an unevaluated function node cannot.
-    if (coef.isNaN) return [ce.NaN, ce.One];
-    if (coef.isZero)
-      return [
-        this.zeroTimesUnresolvedPoint() ??
-          this.zeroTimesLists() ??
-          this.zeroTimesErrorsAtInfinity() ??
-          (this.terms.some(isNonFiniteTerm)
-            ? ce.NaN
-            : coef.isExact
-              ? ce.Zero
-              : ce.number(coef)),
-        ce.One,
-      ];
-    if (coef.isPositiveInfinity || coef.isNegativeInfinity) {
-      const infinity = coef.isPositiveInfinity
-        ? ce.PositiveInfinity
-        : ce.NegativeInfinity;
-      if (this.terms.length === 0) return [infinity, ce.One];
-      // `∞ · (remaining factors)`: the sign of the result follows the sign of
-      // the remaining factors' product; a provably-zero factor is the
-      // indeterminate `0 · ∞ = NaN`; an unknown sign stays symbolic (`∞ · x`).
-      this.coefficient = ce._numericValue(1);
-      const grouped = this.groupedByDegrees({ mode: 'expression' });
-      this.coefficient = coef;
-      if (grouped === null) return [ce.NaN, ce.NaN];
-      const rest = termsAsExpression(ce, this._matrixContext, grouped);
-      if (isLiteral(rest, 0)) return [ce.NaN, ce.NaN];
-      if (rest.isPositive === true) return [infinity, ce.One];
-      if (rest.isNegative === true)
-        return [
-          coef.isPositiveInfinity ? ce.NegativeInfinity : ce.PositiveInfinity,
-          ce.One,
-        ];
-      return [libraryFn(ce, 'Multiply', [infinity, rest]), ce.One];
-    }
+    const special = this.withSpecialCoefficient('expression');
+    if (special !== undefined) return [special, ce.One];
 
     // If the coef is -1, temporarily set it to 1 (only an exact -1: a float
     // -1 is kept as a coefficient, as any other float coefficient is)
@@ -2380,7 +2358,7 @@ export function canonicalDivide(op1: Expression, op2: Expression): Expression {
     // with `L: list<real>` is a list of zeros of the length of `L`, not the
     // scalar `0`. The quotient stays, and evaluation broadcasts it over the
     // value of `L`.
-    if (isCollectionShaped(op2)) return libraryFn(ce, 'Divide', [op1, op2]);
+    if (isListValued(op2)) return libraryFn(ce, 'Divide', [op1, op2]);
     // Be conservative with constant (no-unknown) denominators that aren't
     // already a literal number. Avoid 0/(1-1) -> 0 during canonicalization.
     // Use structural mode so the expression is bound and can evaluate later.
@@ -2405,6 +2383,13 @@ export function canonicalDivide(op1: Expression, op2: Expression): Expression {
   // A numerator that is infinite only by the value it holds blocks both
   // folds: the quotient is kept, and its evaluation reads the value.
   if (staticallyTrue(op2, (x) => x.isInfinity)) {
+    // An absent factor takes precedence over an infinite factor. A list
+    // still needs the broadcast below to supply its shape.
+    if (
+      isAbsentArithmeticOperand(op1) &&
+      !typeMayCarryQuotientShape(op1.type.type)
+    )
+      return ce.Missing;
     if (staticallyTrue(op1, (x) => x.isInfinity)) return ce.NaN;
     if (op1.isInfinity) return libraryFn(ce, 'Divide', [op1, op2]);
     // Same shape exemption as the a/0 rule above: [1,2]/∞ broadcasts to
@@ -2421,6 +2406,8 @@ export function canonicalDivide(op1: Expression, op2: Expression): Expression {
       return op1.unknowns.length === 0
         ? libraryFn(ce, 'Divide', [op1, op2])
         : ce.NaN;
+    // A constant such as tan(π/2) can still give infinity at evaluation.
+    if (mayEvaluateToNonFinite(op1)) return libraryFn(ce, 'Divide', [op1, op2]);
     // A float numerator gives the float `0` (`2.5/∞` is `0.0`): a float
     // operand makes a numeric result a float.
     return isNumber(op1) && !op1.isExact ? asFloat(ce.Zero) : ce.Zero;
@@ -2948,7 +2935,7 @@ export function div(num: Expression, denom: number | Expression): Expression {
     if (
       isFunction(denom, 'Multiply') &&
       denom.ops.some((op) => isLiteral(op, 0)) &&
-      isCollectionShaped(denom)
+      isListValued(denom)
     )
       return libraryFn(ce, 'Divide', [num, denom]);
     if (isLiteral(num, 0)) {
@@ -2959,8 +2946,7 @@ export function div(num: Expression, denom: number | Expression): Expression {
       // A divisor that is a collection by its type gives a list of zeros of its
       // length, as in `canonicalDivide`: the quotient stays, and evaluation
       // broadcasts it.
-      if (isCollectionShaped(denom))
-        return libraryFn(ce, 'Divide', [num, denom]);
+      if (isListValued(denom)) return libraryFn(ce, 'Divide', [num, denom]);
       // A divisor that is a constant whose value may be zero keeps the
       // quotient (`isConstantThatMayBeZero()`): `0/z` with `z` a constant of
       // value 0 is `0/0`, and its evaluation gives `NaN`.
@@ -3127,8 +3113,8 @@ export function canonicalMultiply(
     );
 
   //
-  // Flatten nested products: `Multiply` is associative, so a canonical
-  // `Multiply` never has a `Multiply` operand. Most callers arrive via
+  // Flatten associative products. Products that can change axes
+  // keep their grouping (keepProductGroup). Most callers arrive via
   // `ce.function('Multiply', …)`, which flattens in `checkNumericArgs`, but
   // direct callers (notably the `InvisibleOperator` canonical handler, which
   // hands us the operands of a product it built itself) do not — so `2f(ab)`
@@ -3182,10 +3168,9 @@ export function canonicalMultiply(
   //
   // Stripping a `Negate` can EXPOSE a nested product that the flatten pass
   // above could not see: `Multiply(Negate(Multiply(a, b)), c)` has no direct
-  // `Multiply` operand, but `unnegate` leaves one behind. A canonical
-  // `Multiply` must never have a `Multiply` operand — `.json` flattens on
-  // serialization, so an unflattened node serializes identically to a
-  // flattened one while `isSame`/`hash` disagree about them (Tycho item 170).
+  // `Multiply` operand, but `unnegate` leaves one behind. Use the same
+  // grouping rule as above so that `.json`, `isSame` and `hash` agree
+  // (Tycho item 170).
   // Re-enter the lifted operands so the sign channel and the flattening stay
   // in lockstep, at any depth. A nested product that is an ellipsis-fold
   // barrier, or that has a spread argument, is left alone, as in the pass
@@ -3202,6 +3187,7 @@ export function canonicalMultiply(
       if (
         isFunction(o, 'Multiply') &&
         isLibraryOperator(o, 'Multiply') &&
+        !keepProductGroup(xs, o.ops) &&
         !containsContinuationOperand(o) &&
         !isSpreadArithmetic(o)
       )
@@ -3308,74 +3294,17 @@ export function canonicalMultiply(
         } else nonNumeric.push(ce.number(s));
       }
       if (product.isZero) {
-        // 0 * ±∞ is the indeterminate form (`NaN`), 0 * NaN = NaN, and 0
-        // times an absent factor is `Missing`
-        // (arithmetic with an absent operand is `Missing`,
-        // `docs/ERROR-MODEL.md`, "`Missing` is a result only", rule 3)
+        // `0·2·x` is `0·x`, and not 0: `x` can hold a list or an infinity when
+        // the product is evaluated (see `foldZeroProducts()`). A factor that is
+        // written as `Missing`, an infinity or `NaN` decides the value now,
+        // unless another factor gives the product a shape.
         if (hasAbsentFactor) return ce.Missing;
-        // A factor that reads a variable with an assigned value keeps the
-        // product: its value is the one the variable holds when the product
-        // is evaluated, and the fold must not read the value it holds now.
-        // With `w := 4`, `Multiply(0, 2, w)` is `0w`, which evaluates to
-        // `NaN` after `w := NaN`. This is the rule of `Multiply(0, w)`, where
-        // there is only one exact factor and nothing to fold, and of `mul()`.
-        // A list or a tuple factor keeps the product too, also with a NaN or
-        // infinite factor: `0·2·L` is a list of zeros of the length of `L`,
-        // as `0·L` is, also for a literal list or tuple (`0·2·[2, 4, 8]` is
-        // `[0, 0, 0]`, `0·2·(1, 2)` is `(0, 0)`, `0·2·NaN·[1, 2]` is
-        // `[NaN, NaN]`, CE-1504). An indexed collection only: a set or an
-        // interval factor is not mapped over.
-        // Otherwise a NaN or infinite literal factor is the indeterminate
-        // form below.
-        const shaped = nonNumeric.some(
-          (x) =>
-            (isCollectionShaped(x) && x.type.matches('indexed_collection')) ||
-            isTupleShapedType(x.type.type)
-        );
         if (
-          shaped ||
-          (!nonNumeric.some(
-            (x) => isNumber(x) && (x.isInfinity === true || x.isNaN === true)
-          ) &&
-            nonNumeric.some((x) => zeroProductReadsVariable(x)))
+          nonNumeric.some((x) => isNumber(x) && (x.isInfinity || x.isNaN)) &&
+          nonNumeric.every((x) => x.type.matches('number'))
         )
-          return ce._fn(
-            'Multiply',
-            sortProductOperands([ce.Zero, ...nonNumeric])
-          );
-        if (nonNumeric.some((x) => x.isInfinity || x.isNaN)) return ce.NaN;
-        // A factor typed `error` always evaluates to an error (such as
-        // `Sin((A, B))` with `A`, `B` lists). The zero must not erase it:
-        // keep the product as `0` times the other factors, so that
-        // evaluation reports that error. The same holds for a factor typed
-        // `missing` (`ln(∞·Missing)`), whose product is `Missing`.
-        if (
-          !nonNumeric.some(
-            (x) => x.type.type === 'error' || x.type.type === 'missing'
-          )
-        ) {
-          if (
-            nonNumeric.some((x) => isNeverFinite(x)) &&
-            !nonNumeric.some((x) => holdsErrorAtInfinity(x))
-          )
-            return ce.NaN;
-          // A factor whose evaluation can give an infinity keeps the product,
-          // as `Multiply(0, k(0))` with one exact factor does: with `k(z)` a
-          // function of the host that returns `1/z`, `2·0·k(0)` is `NaN`, and
-          // a limit that substitutes 0 in `2·z·k(z)` reads that value. So does
-          // a factor whose evaluation gives an error (`2·0·sin(∞·x)`).
-          if (
-            nonNumeric.some(
-              (x) => mayEvaluateToNonFinite(x) || holdsErrorAtInfinity(x)
-            )
-          )
-            return libraryFn(
-              ce,
-              'Multiply',
-              sortProductOperands([ce.Zero, ...nonNumeric])
-            );
-          return product.isExact ? ce.Zero : ce.number(product);
-        }
+          return ce.NaN;
+        sign = 1;
       }
       // The fold can produce a NEGATIVE real coefficient even though the sign
       // pass above normalized every literal positive — only a product with
@@ -3696,7 +3625,10 @@ function hasMatrixPart(x: Expression): boolean {
  * of matrices is distributed: `r·(B + C)` is `r·B + r·C`.
  */
 function isScalarFactor(x: Expression): boolean {
-  return !hasCollectionShape(x) && !mayBeTensorProductOperand(x);
+  // A sum can have an inferred scalar type while an untyped parameter
+  // in it can still receive a matrix. The factor that selected matrix
+  // expansion must stay out of its recursive scalar subproduct.
+  return !mayBeTensorProductOperand(x) && !hasMatrixPart(x);
 }
 
 /**
@@ -4041,6 +3973,37 @@ function hasPointProductOperands(xs: ReadonlyArray<Expression>): boolean {
   return false;
 }
 
+/**
+ * True when a factor of the product `xs` is a collection or a point, and
+ * another one is a number only if a symbol in it has no list as its value
+ * (`readsPossibleList()`): `x * [5, 6]` with `x` a parameter with no declared
+ * type, or a symbol declared `any`.
+ *
+ * With a number in place of `x`, each element of the collection is multiplied
+ * by it. With a list, the elements are paired, or the product is a matrix
+ * product. The product of each element by `x` has the value of the first case
+ * only: `[5x, 6x]` with `x = [7, 1]` is `[[35, 5], [42, 6]]`, not `[35, 6]`.
+ * So such a product stays as written until the symbol has a value.
+ *
+ * `operandsAreValues` is `true` when the factors are already evaluated.
+ */
+function hasPossibleListCofactor(
+  xs: ReadonlyArray<Expression>,
+  operandsAreValues: boolean
+): boolean {
+  const isWhole = (x: Expression) => isBroadcastableCollection(x) || isTuple(x);
+  // The collections are read first: a product of numbers and symbols, the
+  // usual case, has none.
+  if (!xs.some(isWhole)) return false;
+  return xs.some(
+    (x) =>
+      !isWhole(x) &&
+      readsPossibleList(x) &&
+      // A symbol that has a value does not wait for one.
+      (operandsAreValues || readsPossibleList(x.evaluate()))
+  );
+}
+
 function mulImpl(
   xs: ReadonlyArray<Expression>,
   expand: boolean,
@@ -4086,6 +4049,17 @@ function mulImpl(
     const mismatch = broadcastLengthMismatch(ce, xs);
     if (mismatch) return mismatch;
   }
+
+  // A matrix product with a factor whose elements cannot be read yet
+  // (`M * Take(v, 2)`, `M * Range(1, n)`) stays as written: each branch below
+  // would pair the rows of the matrix with these elements.
+  if (!unresolvedFactor && isMatrixProductWithoutElements(xs))
+    return libraryFn(ce, 'Multiply', xs);
+
+  // `x * [5, 6]` with `x` a parameter that may receive a list stays as
+  // written until `x` has a value.
+  if (hasPossibleListCofactor(xs, operandsAreValues))
+    return libraryFn(ce, 'Multiply', xs);
 
   // An unknown/infinite-length indexed collection (a `Cycle`, a `Filter`, a
   // symbolic-length `Range`) can't be materialized or eagerly zipped without
@@ -4188,8 +4162,7 @@ function mulImpl(
   // value is not folded to `0`: the product must keep the value the variable
   // holds when it is evaluated, not the value it holds now. With `w := NaN`,
   // `0·w` evaluates to `NaN`, and after `w := 4` it evaluates to `0`. This is
-  // the rule of `BoxedSymbol.mul(0)` (`boxed-symbol.ts`) and of a canonical
-  // `Multiply(0, w)`, so `w.mul(0)`, `w.mul(ce.Zero)` and `ce.Zero.mul(w)`
+  // the rule of a canonical `Multiply(0, w)` too, so `w.mul(0)`, `w.mul(ce.Zero)` and `ce.Zero.mul(w)`
   // give the same product. The other factors are dropped, as the fold drops
   // them: a free symbol or a finite number times `0` is `0`. The fold below
   // handles three cases instead: a `NaN` or an infinite literal factor (the
@@ -4887,6 +4860,20 @@ export function mulNEvaluated(
     const mismatch = broadcastLengthMismatch(ce, xs);
     if (mismatch) return mismatch;
   }
+  // A matrix product that cannot be computed yet stays as written, with its
+  // factors rounded (see `mulImpl`).
+  if (!unresolvedFactor && isMatrixProductWithoutElements(xs))
+    return libraryFn(
+      ce,
+      'Multiply',
+      xs.map((x, i) => (numeric?.[i] ? x : x.N()))
+    );
+  if (hasPossibleListCofactor(xs, false))
+    return libraryFn(
+      ce,
+      'Multiply',
+      xs.map((x, i) => (numeric?.[i] ? x : x.N()))
+    );
   // Unknown/infinite-length indexed collection → lazy `Map` (see `mul`, which
   // documents why this precedes the tensor branch); the `N`-wrap threads
   // through so elements float on access.
@@ -5048,6 +5035,9 @@ export function mulNEvaluated(
       const mismatch = broadcastLengthMismatch(ce, xs);
       if (mismatch) return mismatch;
     }
+    if (!unresolvedFactor && isMatrixProductWithoutElements(xs))
+      return libraryFn(ce, 'Multiply', xs);
+    if (hasPossibleListCofactor(xs, true)) return libraryFn(ce, 'Multiply', xs);
     if (!unresolvedFactor && xs.some(isUnknownLengthBroadcast))
       return lazyBroadcastMap(
         ce,
@@ -5736,11 +5726,16 @@ function mulTensors(
     // `[[x, 1], [2, 3]]` with `x` an untyped parameter is a matrix only if
     // `x` is a number: the product stays as written until `x` has a value.
     // So does `[x, y] * [5, 6]`, a matrix product if `x` and `y` are rows.
-    // So does the product of `[v, v]` with `v` a list that has no value here:
-    // the broadcast would multiply each row.
+    // So does the product of `[v, v]`, or of a matrix and `Take(v, 2)`, with
+    // `v` a list that has no value here: the broadcast would multiply each row.
     // Under `.N()`, its factors are rounded.
     if (
-      evaluated.some((x) => hasCellsOfUnknownRank(x) || hasRowsWithoutValue(x))
+      evaluated.some(
+        (x) =>
+          hasCellsOfUnknownRank(x) ||
+          hasRowsWithoutValue(x) ||
+          isCollectionWithoutElements(x)
+      )
     )
       return libraryFn(
         ce,
@@ -5773,7 +5768,9 @@ function mulTensors(
   // - a collection of vectors or matrices (`Scan(L, Add, 0)` with
   //   `L: list<matrix<number>>`), always. A tensor of rank 3 beside a matrix
   //   then leaves the product unevaluated. Over the limit of
-  //   `lazyCollectionAsList()` the product stays unevaluated.
+  //   `lazyCollectionAsList()` the product stays unevaluated, and so does it
+  //   when the elements cannot be read yet. But a list that is not a matrix,
+  //   whatever the value of a row (`[Take(v, 2), 1]`), is broadcast.
   // - a collection whose elements have no known type (`Map(Reverse, L)`,
   //   typed `list<unknown>`), only beside a matrix whose shape is known:
   //   two such collections keep the product of each entry, as compiled code
@@ -5784,7 +5781,15 @@ function mulTensors(
   for (const [i, x] of evaluated.entries()) {
     if (lazyRanks[i] !== undefined) {
       const list = lazyCollectionAsList(x);
-      if (list === undefined) return libraryFn(ce, 'Multiply', xs);
+      if (list === undefined) {
+        const isBroadcast =
+          isFunction(x, 'List') &&
+          lazyRanks[i] === 2 &&
+          holdsCollectionWithoutElements(x);
+        if (!isBroadcast) return libraryFn(ce, 'Multiply', xs);
+        operands.push(x);
+        continue;
+      }
       // The list can hold absent cells, read as `NaN` as above.
       operands.push(absentCellsAsNaN(ce, list));
     } else if (knownMatrix && isLazyCollectionOfUnknownElements(x)) {

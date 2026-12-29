@@ -2,6 +2,7 @@ import {
   registerBinaryIR,
   registerNumericServices,
 } from './machine-alternatives.js';
+import { foldZeroProducts } from '../boxed-expression/maybe-zero.js';
 import { Complex } from 'complex.js';
 import type { BigNum } from '../numerics/types.js';
 import type { MathJsonExpression } from '../../math-json/types.js';
@@ -63,6 +64,8 @@ import {
 import { boxStoreElement } from '../boxed-expression/machine-number.js';
 import { isViewOverHeldEagerSource } from '../boxed-expression/boxed-function.js';
 import {
+  collectionOfOneWalk,
+  hasLazyEffect,
   isLiteralWithSequenceElement,
   listedBroadcastOperands,
 } from '../boxed-expression/listed-element.js';
@@ -266,7 +269,7 @@ import {
   NON_ENUMERABLE_DOMAIN,
   NON_ENUMERABLE_BOUNDS,
   UnindexedBody,
-  RefusedBody,
+  DecidedReduction,
   bigOpBoundsError,
   classifyBigopDomain,
   hasOneSidedLimits,
@@ -566,9 +569,8 @@ import {
 import { isSymbolicInteger } from '../boxed-expression/operand-facts.js';
 import {
   isElementwiseWhich,
-  isListCondition,
   isRestriction,
-  restrictionParts,
+  wholeRestriction,
 } from '../boxed-expression/conditional-value.js';
 import {
   cmp,
@@ -580,13 +582,10 @@ import {
   refineExactConstants,
 } from '../boxed-expression/compare.js';
 import { isActivatedDefinition } from '../boxed-expression/ambient-chain.js';
-import { exactArgumentSourceOf } from '../boxed-expression/exact-argument-source.js';
 import {
   isExactRealLiteral,
   exactRealValueOf,
   exactSourceOf,
-  readsApproximatedParameter,
-  rereadValueOf,
 } from '../boxed-expression/constraint-subject.js';
 import {
   canonical,
@@ -609,7 +608,9 @@ import {
   isShapedNumericType,
   resolveShapedTypeAlias,
   unionHasGenuineScalarBranch,
+  impureCountIsReadByWalk,
   isWalkableFiniteCollection,
+  operandOfOneWalk,
   listedFlatMapView,
   listedFlatMapViewAsync,
   isInfiniteListing,
@@ -617,6 +618,7 @@ import {
   isScalarLiftHead,
   SCALAR_LIFT_DESCENT,
   isTupleOrTupleUnionShapedType,
+  typeIsLinearAlgebraCollection,
 } from '../collection-utils.js';
 import { signFromAssumedPart } from './complex.js';
 import { complexParts } from './complex-parts.js';
@@ -636,12 +638,14 @@ import {
 import {
   isLibraryConstant,
   isLibraryOperator,
+  libraryFn,
   shadowsLibraryName,
 } from '../library-shadowing.js';
 import {
   MeasuredWalk,
   failedWalkErrorSince,
   incompleteWalkCount,
+  takeBackIncompleteWalks,
 } from '../boxed-expression/incomplete-walks.js';
 import { registerBigOpClosedForm } from '../symbolic/big-op-closed-form.js';
 
@@ -1779,18 +1783,6 @@ function operandsOf(
   return isFunction(expression) ? expression.ops : [];
 }
 
-/** True when an operand of `expression`, whose evaluated operands are
- * `values`, reads a parameter bound to the float of its argument
- * (`readsApproximatedParameter()`). */
-function readsApproximatedParameters(
-  expression: Expression | undefined,
-  values: ReadonlyArray<Expression>
-): boolean {
-  return values.some((value, i) =>
-    readsApproximatedParameter(originalOperand(expression, i), value)
-  );
-}
-
 /** True when `x` is a constant expression with a float in it (`2.5/π`): its
  * value is known only to the precision of the float. */
 function isInexactConstantExpression(x: Expression): boolean {
@@ -1912,15 +1904,10 @@ function applyRounding(
   // Under `.N()`, an operand whose exact value is known is rounded exactly
   // too (`exactRoundingOperand()`). The integer is then boxed as a float, as
   // the result of `.N()` is when the operand is approximated: the form of the
-  // result must not depend on which of the two ways computed it. A
-  // parameter bound to the float of its argument is read the same way in an
-  // exact evaluation (`readsApproximatedParameter()`), and the integer stays
-  // exact, as the rounded float would be.
+  // result must not depend on which of the two ways computed it.
   const exactOperand = numericApproximation
     ? exactRoundingOperand(x, mode, original)
-    : readsApproximatedParameter(original, x)
-      ? (exactRoundingOperand(x, mode, original) ?? x)
-      : x;
+    : x;
   if (exactOperand !== undefined) {
     const exact = roundExactReal(exactOperand, mode);
     if (exact !== undefined) {
@@ -2215,13 +2202,7 @@ function roundToStep(
   if (step.isComplex || step.isFinite !== true) return undefined;
   if (step.isSame(0)) return ce.NaN;
   const k = step.isNegative ? step.neg() : step;
-  // A parameter bound to the float of its argument is read exactly in an
-  // exact evaluation too (`readsApproximatedParameter()`), and the result
-  // keeps the exact form.
-  if (
-    (numericApproximation || readsApproximatedParameter(originalX, x)) &&
-    isExactRealLiteral(k)
-  ) {
+  if (numericApproximation && isExactRealLiteral(k)) {
     const quotient = x.div(k);
     const exactX = isExactRealLiteral(x)
       ? x
@@ -2237,10 +2218,7 @@ function roundToStep(
     // from enclosures of its quotient (`roundExactConstant()`).
     if (n === undefined && exactX === undefined && originalX !== undefined)
       n = roundExactConstant(ce.function('Divide', [originalX, k]), mode, true);
-    if (n !== undefined)
-      return numericApproximation
-        ? ce.number(n).mul(k).N()
-        : ce.number(n).mul(k);
+    if (n !== undefined) return ce.number(n).mul(k).N();
     const r = round(quotient);
     return r === undefined ? undefined : r.mul(k);
   }
@@ -3658,28 +3636,7 @@ function nonZeroLiteral(d: OperandDescriptor): boolean | undefined {
  * is at that predicate and is not repeated.
  * ------------------------------------------------------------------------ */
 
-/** Twin of `isLinearAlgebraCollection`: is this the kind of collection —
- * a list, a generic collection, an indexed collection or an index span —
- * that participates in linear-algebra arithmetic? Numeric tuples are
- * deliberately excluded; they are scaled component-wise instead. */
-function isLinearAlgebraCollectionType(t0: Type): boolean {
-  const t = resolveTypeAlias(t0);
-  if (
-    t === 'list' ||
-    t === 'collection' ||
-    t === 'indexed_collection' ||
-    t === 'range'
-  )
-    return true;
-  return (
-    typeof t !== 'string' &&
-    (t.kind === 'list' ||
-      t.kind === 'collection' ||
-      t.kind === 'indexed_collection')
-  );
-}
-
-/** Twin of `isFixedShapeCollection`: a dimensioned list — a `vector<n>`, a
+/** Is `t0` a dimensioned list — a `vector<n>`, a
  * `matrix`, a higher-rank tensor. A tensor of unknown rank (`dimensions` is
  * `null`) has no fixed shape: it broadcasts like an abstract collection
  * (`dimensionlessIndexedElementType`). */
@@ -5554,7 +5511,7 @@ function addTypeOnTypes(
     if (
       others.every(
         (x) =>
-          !isLinearAlgebraCollectionType(x.type) &&
+          !typeIsLinearAlgebraCollection(x.type) &&
           !isBroadcastCollectionTypeOf(x.type)
       )
     )
@@ -5568,7 +5525,7 @@ function addTypeOnTypes(
   }
   // Collection-typed operands widen to the collection type. Handled before
   // the NaN/finiteness early-returns for the same reason as the tuple branch.
-  if (args.some((x) => isLinearAlgebraCollectionType(x.type))) {
+  if (args.some((x) => typeIsLinearAlgebraCollection(x.type))) {
     const isBroadcastShaped = (x: OperandDescriptor) =>
       isFixedShapeCollectionType(x.type) || isBroadcastCollectionTypeOf(x.type);
     const shaped = args.filter(isBroadcastShaped);
@@ -9018,7 +8975,7 @@ function evaluateDirichletBeta(
  * The operands of a one-operand `Sum`/`Product` (`Sum(xs)`, no indexing set)
  * with an operand that can be ABSENT AS A WHOLE replaced by its value; the
  * operands unchanged when the rule does not apply; and `undefined` when the
- * operand is absent, in which case the caller answers `NaN`.
+ * operand is absent, in which case the caller answers `Missing`.
  *
  * The operand is typed `missing | list<…>`: a row read `At(x, i)` of a list
  * of lists, a lazy view over one (`Map(f, At(x, i))`), or a restricted list
@@ -9095,7 +9052,8 @@ function withAbsentableOperandResolvedAsync(
  * `NaN`), where the sum of an absent collection is `Missing`. A list of
  * conditions restricts each cell, not the collection, so it is not lifted.
  *
- * The result is `undefined` when `operand` is not a restriction, and otherwise
+ * The result is `undefined` when `operand` is not a restriction and is not a
+ * name that holds one (`holdsRestriction`), and otherwise
  * the value of the reduction (`value`), or the operand to continue with
  * (`operand`) when its condition is decided.
  *
@@ -9108,7 +9066,7 @@ function restrictedReduction(
   operand: Expression,
   numericApproximation: boolean | undefined
 ): RestrictedReduction | undefined {
-  if (!isRestriction(operand)) return undefined;
+  if (!holdsRestriction(operand)) return undefined;
   const value = operand.evaluate();
   const held = wholeRestriction(value);
   if (held === undefined) return decidedRestriction(operator, operand, value);
@@ -9124,6 +9082,18 @@ function restrictedReduction(
   };
 }
 
+/**
+ * Whether `operand` is a restriction, or a symbol whose value is one. The
+ * type of a symbol does not answer: a local declared `unknown` can be
+ * inferred as a number from its use in the `Sum`, and hold a restricted list.
+ */
+function holdsRestriction(operand: Expression): boolean {
+  return (
+    isRestriction(operand) ||
+    (isSymbol(operand) && isRestriction(operand.value))
+  );
+}
+
 type RestrictedReduction = { value: Expression } | { operand: Expression };
 
 /**
@@ -9137,20 +9107,26 @@ function decidedRestriction(
   operand: Expression,
   value: Expression
 ): RestrictedReduction {
-  if (operand.isPure && !hasAsyncOnlyApplication(operand)) return { operand };
   if (isAbsentScalarSymbol(value)) return { value: operand.engine.Missing };
+  if (operand.isPure && !hasAsyncOnlyApplication(operand)) return { operand };
   const refusal = errorValue(value, { operator, index: 1 });
   return refusal !== undefined ? { value: refusal } : { operand: value };
 }
 
-/** The parts of `x` when it is a collection restricted as a whole. */
-function wholeRestriction(
-  x: Expression
-): { value: Expression; condition: Expression } | undefined {
-  const parts = restrictionParts(x);
-  return parts?.value.isCollection && !isListCondition(parts.condition)
-    ? parts
-    : undefined;
+/**
+ * The value of `Sum(body)` or `Product(body)` (no indexing set) for the
+ * evaluated `body` of an `UnindexedBody`: the reduction under the condition
+ * when `body` is a restricted collection (`restrictedReduction`), and the
+ * operator over `body` otherwise.
+ */
+function unindexedReduction(
+  operator: 'Sum' | 'Product',
+  body: Expression,
+  reduced: RestrictedReduction | undefined
+): Expression {
+  return reduced !== undefined && 'value' in reduced
+    ? reduced.value
+    : body.engine._fn(operator, [body]);
 }
 
 /**
@@ -9163,7 +9139,7 @@ function restrictedReductionAsync(
   operand: Expression,
   options: EvaluateHandlerOptions
 ): Promise<RestrictedReduction> | undefined {
-  if (!isRestriction(operand)) return undefined;
+  if (!holdsRestriction(operand)) return undefined;
   const ce = operand.engine;
   const exact = awaitedOperandOptions(options, { numericApproximation: false });
   return (async () => {
@@ -9642,7 +9618,7 @@ function evaluateGamma(
  * `undefined` when the call has bounds, or its operand is neither: a type
  * inferred from a value (`p := (1, 2)`) can change with the next assignment,
  * so an operand whose type depends on an inferred type is refused when the
- * call is evaluated (`heldTupleReduction`, and `RefusedBody` in
+ * call is evaluated (`heldTupleReduction`, and `DecidedReduction` in
  * `reduceBigOp`).
  */
 function bareTupleReduction(
@@ -10668,6 +10644,18 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         const exact = numericApproximation
           ? operandsWithExactCoefficient(engine!, originals, [num, den])
           : undefined;
+        // Exact evaluation can leave a call such as tan(1) symbolic.
+        // A finite result type for a library call on literal numbers
+        // settles the quotient. A user declaration cannot prove this.
+        if (
+          den.isInfinity &&
+          isFunction(num) &&
+          isLibraryOperator(num) &&
+          num.isPure &&
+          num.ops.every((x) => isNumber(x)) &&
+          num.type.matches('complex')
+        )
+          return engine!.Zero;
         const res = exact ? exact[0].div(exact[1]) : num.div(den);
         if (numericApproximation && res.operator !== 'Divide') return res.N();
         // A quotient that stays a `Divide` can hold an exact factor that
@@ -10738,7 +10726,7 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         // A value of a kind admitted as a number whose kind has a `power`
         // hook (a measurement) is an operand, as at `Exp`: `Exp2(x)` is
         // `Power(2, x)`.
-        args = checkNumericArgs(engine, args, { count: 1, carrier: 'power' });
+        args = checkNumericArgs(engine, 'Exp2', args);
         // See the `Exp` guard above: `['Exp2', 11, 12]` used to canonicalize
         // to `Power(2, 11, Error(…))`.
         if (args.length !== 1 || !args.every((x) => x.isValid))
@@ -11308,12 +11296,9 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         // (`exactRoundingOperand()`) has its fractional part computed
         // exactly, and the result is approximated. The float of
         // `(25! − 1)/3` at 21 digits has no fractional digits left, so
-        // `x − floor(x)` of the float is `0`, not `0.666…`. A parameter
-        // bound to the float of its argument is read so in an exact
-        // evaluation too (`readsApproximatedParameter()`), and the result
-        // is a float, as the fractional part of the float is.
-        const original = originalOperand(expression, 0);
-        if (numericApproximation || readsApproximatedParameter(original, x)) {
+        // `x − floor(x)` of the float is `0`, not `0.666…`.
+        if (numericApproximation) {
+          const original = originalOperand(expression, 0);
           const exact = exactRoundingOperand(x, 'floor', original);
           const k =
             exact === undefined ? undefined : roundExactReal(exact, 'floor');
@@ -12677,24 +12662,13 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       // computes by name. See `numericCanonicalHandler`.
       canonical: numericCanonicalHandler('Ln'),
 
-      // The carrier is every point where the logarithm has a value — all
-      // of `number` except NaN: the finite complex numbers (`Ln(0) = −∞`
-      // is an in-carrier pole VALUE; `Ln(−1) = iπ` is the complex
-      // extension), the signed infinities (`Ln(+∞) = +∞`;
-      // `Ln(−∞) = ∞ + iπ`, which is why the result carries the wide
-      // `infinity` arm), and `~oo`: `Ln(~oo) = ~oo`, because the real
-      // part grows without bound in every direction of approach while the
-      // imaginary part stays bounded, so the modulus is infinite — the
-      // point at infinity (ruled 2026-09-01, reversing the 2026-08-31
-      // choice that made `~oo` an error here for uniformity with `Sin`;
-      // the same modulus rule gives `Power(~oo, 1/2) = ~oo`). The values
-      // at these points are the quotient rule of
-      // `logarithmAtExceptionalPoint` (boxed-expression/logarithm.ts),
-      // which the `Log` handler shares. `NaN` propagates (explicit: this
-      // carrier is not a subtype of `complex`, so the policy derived from
-      // the signature would be `reject`). The optional base slot is a
-      // pass-through: `Ln(a, b)` canonicalizes to `Log(a, b)`, whose base
-      // carrier applies.
+      // At complex infinity the real part of Ln grows without bound in
+      // every direction while the imaginary part stays bounded. Thus
+      // `Ln(~oo) = ~oo`. Ln and Log share `logarithmAtExceptionalPoint`.
+      // With a base, `Ln(a, b)` canonicalizes to `Log(a, b)`.
+      //
+      // Including infinities makes the default NaN policy reject the
+      // argument, so specify propagation explicitly.
       signature:
         '(broadcastable<complex | infinity>, base: broadcastable<complex | infinity>?) -> complex | infinity',
       nanBehavior: 'propagate',
@@ -12961,13 +12935,10 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       sgn: ([x]) => lnSign(x),
       canonical: (ops, { engine }) => {
         // The operand is checked as the canonical form of `Log` checks it
-        // (`carrier: true`): the `Log` call below is not canonicalized
+        // (`NUMERIC_OPERATORS`): the `Log` call below is not canonicalized
         // again, so with only an arity check a string, a residue class or
         // a quantity was admitted, where `Log` refuses it.
-        const [x, ...rest] = checkNumericArgs(engine, ops, {
-          count: 1,
-          carrier: true,
-        });
+        const [x, ...rest] = checkNumericArgs(engine, 'Lb', ops);
         return engine._fn('Log', [x, engine.number(2), ...rest]);
       },
     },
@@ -12989,13 +12960,10 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         // An extra operand stays after the base 10, so that it is not read
         // as the base.
         // The operand is checked as the canonical form of `Log` checks it
-        // (`carrier: true`): the `Log` call below is not canonicalized
+        // (`NUMERIC_OPERATORS`): the `Log` call below is not canonicalized
         // again, so with only an arity check a string, a residue class or
         // a quantity was admitted, where `Log` refuses it.
-        const [x, ...rest] = checkNumericArgs(engine, ops, {
-          count: 1,
-          carrier: true,
-        });
+        const [x, ...rest] = checkNumericArgs(engine, 'Lg', ops);
         return engine._fn(
           'Log',
           rest.length === 0 ? [x] : [x, engine.number(10), ...rest]
@@ -13019,13 +12987,10 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         // An extra operand stays after the base 10, so that it is not read
         // as the base.
         // The operand is checked as the canonical form of `Log` checks it
-        // (`carrier: true`): the `Log` call below is not canonicalized
+        // (`NUMERIC_OPERATORS`): the `Log` call below is not canonicalized
         // again, so with only an arity check a string, a residue class or
         // a quantity was admitted, where `Log` refuses it.
-        const [x, ...rest] = checkNumericArgs(engine, ops, {
-          count: 1,
-          carrier: true,
-        });
+        const [x, ...rest] = checkNumericArgs(engine, 'Log10', ops);
         return engine._fn(
           'Log',
           rest.length === 0 ? [x] : [x, engine.number(10), ...rest]
@@ -13047,13 +13012,10 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       sgn: ([x]) => lnSign(x),
       canonical: (ops, { engine }) => {
         // The operand is checked as the canonical form of `Log` checks it
-        // (`carrier: true`): the `Log` call below is not canonicalized
+        // (`NUMERIC_OPERATORS`): the `Log` call below is not canonicalized
         // again, so with only an arity check a string, a residue class or
         // a quantity was admitted, where `Log` refuses it.
-        const [x, ...rest] = checkNumericArgs(engine, ops, {
-          count: 1,
-          carrier: true,
-        });
+        const [x, ...rest] = checkNumericArgs(engine, 'Log2', ops);
         return engine._fn('Log', [x, engine.number(2), ...rest]);
       },
     },
@@ -13268,13 +13230,8 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         if (!numericApproximation) [a, b] = floatOperandsOfModulo(a, b);
         // Under `.N()`, `Mod` jumps where `a/b` is an integer: the exact
         // values of exact operands are used near such a point
-        // (`exactModUnderN()`). So is a parameter bound to the float of its
-        // argument in an exact evaluation (`readsApproximatedParameter()`),
-        // and the result is a float, as for a float operand.
-        if (
-          numericApproximation ||
-          readsApproximatedParameters(expression, [a, b])
-        ) {
+        // (`exactModUnderN()`), and the result is a float.
+        if (numericApproximation) {
           const exact = exactModUnderN(a, b, expression);
           if (exact !== undefined) return exact;
         }
@@ -13984,7 +13941,7 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
           ops.some(
             (x) =>
               isTensorOperand(x) ||
-              isLinearAlgebraCollectionType(x.type) ||
+              typeIsLinearAlgebraCollection(x.type) ||
               isBroadcastCollectionTypeOf(x.type)
           )
         ) {
@@ -14024,7 +13981,7 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
           if (
             others.every(
               (x) =>
-                !isLinearAlgebraCollectionType(x.type) &&
+                !typeIsLinearAlgebraCollection(x.type) &&
                 !isBroadcastCollectionTypeOf(x.type)
             )
           ) {
@@ -14066,13 +14023,13 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         // before, arm by arm.
         const unionTensors = ops.filter((x) => isUnionOfTensorTypes(x.type));
         const definiteCollections = ops.filter((x) =>
-          isLinearAlgebraCollectionType(x.type)
+          typeIsLinearAlgebraCollection(x.type)
         );
         const collectionOps =
           definiteCollections.length > 0 || unionTensors.length >= 2
             ? ops.filter(
                 (x) =>
-                  isLinearAlgebraCollectionType(x.type) ||
+                  typeIsLinearAlgebraCollection(x.type) ||
                   unionTensors.includes(x) ||
                   isBroadcastCollectionTypeOf(x.type)
               )
@@ -14090,7 +14047,7 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
           // `number` (`scalarFactorCellType`): with `a := [1, 2, 3]`, the
           // product `a·x` is `[0.5, 1, 1.5]` when `x` is `0.5`.
           const others = ops.filter(
-            (x) => !isLinearAlgebraCollectionType(x.type)
+            (x) => !typeIsLinearAlgebraCollection(x.type)
           );
           const scalarTypes = scalarFactorCellTypes(others, engine);
           if (scalarTypes !== undefined)
@@ -15007,7 +14964,7 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       },
       examples: ['PlusMinus(1, 0.1)'],
       canonical: (args, { engine: ce }) => {
-        args = checkNumericArgs(ce, args, 2);
+        args = checkNumericArgs(ce, 'PlusMinus', args);
         if (args.length === 0) return ce.error('missing');
         // `q` stays as written: `PlusMinus(p, q)` is the list
         // `[p - q, p + q]` for every `q`, so two signs in one formula pair
@@ -15022,13 +14979,28 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       // The branches are built by `Subtract` and `Add`, not by `x.add()`:
       // the operators keep an exact value (`-1 \pm \sqrt{5}` is
       // `[-1 - √5, -1 + √5]`) and map over a list operand.
-      evaluate: ([x, y], { engine, numericApproximation }) =>
-        engine.function('List', [
+      evaluate: (ops, { engine, numericApproximation }) => {
+        // Both branches read a collection operand: one with an effect is
+        // listed first, so that they read the same elements.
+        // An element that a `Filter` cannot decide is left out, as in one
+        // branch alone, so the value is kept.
+        const walks = incompleteWalkCount();
+        // Two operands with an effect are read in step, as in `Add`, unless a
+        // walk gives their count.
+        const isOnlyEffect = ops.filter(hasLazyEffect).length === 1;
+        const [x, y] = listedBroadcastOperands(ops).map((op) =>
+          isOnlyEffect || impureCountIsReadByWalk(op)
+            ? (collectionOfOneWalk(op) ?? op)
+            : op
+        );
+        takeBackIncompleteWalks(walks);
+        return engine.function('List', [
           engine
             .function('Subtract', [x, y])
             .evaluate({ numericApproximation }),
           engine.function('Add', [x, y]).evaluate({ numericApproximation }),
-        ]),
+        ]);
+      },
     },
 
     Power: {
@@ -15687,19 +15659,9 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       description:
         'Approximate a real number by a rational. With a second argument `tolerance`, return the rational with the smallest denominator that approximates the number to within `tolerance` (a continued-fraction convergent); with no tolerance, rationalize the machine float of the number (about 15 digits), as single-argument `Rational`.',
       complexity: 2400,
-      // The value is a FINITE real: no rational lies within any tolerance of
-      // an infinity, and the continued-fraction expansion needs the order of
-      // the real line, so every infinity and every non-real number is
-      // off-carrier — an `incompatible-type` error at boxing (no `canonical`
-      // handler, no fast path). `Rationalize(+∞)` used to answer `+∞` under
-      // a `rational` claim. A NaN value propagates. The tolerance is a
-      // NON-NEGATIVE finite real, spelled as the range type: a negative
-      // literal is refused at boxing (it used to be read as its absolute
-      // value), and a NaN tolerance is a contract violation (`reject`), not
-      // a value to propagate — the derived policy for a `real` slot would
-      // be `propagate`, hence the explicit pair. Ruling recorded in
-      // `docs/plans/2026-08-30-error-model-implementation.md`, Phase F
-      // batch 10.
+      // Continued fractions require an ordered real input, and no rational
+      // approximates infinity within a finite tolerance. NaN propagates as
+      // the input value but cannot specify an error bound.
       signature: '(x: broadcastable<real>, tolerance: real<0..>?) -> rational',
       nanBehavior: ['propagate', 'reject'],
       examples: [
@@ -16072,14 +16034,9 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         if (!numericApproximation) [a, b] = floatOperandsOfModulo(a, b);
         // `Remainder` jumps where `a/b` is a half-integer, so exact operands
         // are read exactly, as for `Mod`: `exactRemainderUnderN()` under
-        // `.N()` or for a parameter bound to the float of its argument
-        // (`readsApproximatedParameter()`), and the exact remainder
-        // otherwise. A float operand takes the float lanes of `apply2()`
-        // below.
-        if (
-          numericApproximation ||
-          readsApproximatedParameters(expression, [a, b])
-        ) {
+        // `.N()`, and the exact remainder otherwise. A float operand takes the
+        // float lanes of `apply2()` below.
+        if (numericApproximation) {
           const exact = exactRemainderUnderN(a, b, expression);
           if (exact !== undefined) return exact;
         } else if (!hasFloatOperand([a, b])) {
@@ -16231,19 +16188,8 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
     Heaviside: {
       description: 'Heaviside step function.',
       complexity: 1200,
-      // The FIRST Contract B domain signature (`docs/ERROR-MODEL.md` §4's
-      // worked example; the Phase F pilot of
-      // `docs/plans/2026-08-30-error-model-implementation.md`, carrier
-      // ruled 2026-08-31): the carrier is exactly where H has a value —
-      // the extended real line, `H(±∞)` = 1/0 included — and the success
-      // type is exactly its values {0, ½, 1}. The consequences, each
-      // ruled: `Heaviside(i)` and `Heaviside(~oo)` are boxing errors
-      // (they were inert forever); the application TYPE is the derived
-      // `rational<0..1>` for a proven extended-real argument and
-      // `rational<0..1> | nan` for a maybe-NaN one — no hand-written type
-      // handler (the claim the retired real-only step-function handler
-      // used to compute is now read off this declaration by the generic
-      // derivation).
+      // The step extends to both signed infinities. Complex infinity
+      // has no sign, so it lies outside the domain.
       signature: '(broadcastable<real | signed_infinity>) -> rational<0..1>',
       parameters: [
         {
@@ -16252,31 +16198,18 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         },
       ],
       examples: ['[Heaviside(-2), Heaviside(0), Heaviside(3)]'],
-      // Explicit: the DERIVED default answers `reject` for this carrier
-      // (an extended-real carrier is not a subtype of `complex`, which is
-      // the mechanical propagate test), and `H(NaN)` must be `NaN` — the
-      // conformed §4 behavior.
+      // Including signed infinities makes the default NaN policy reject
+      // the argument. Heaviside must propagate NaN.
       nanBehavior: 'propagate',
-      // H has a value at EVERY point of its carrier, and its three values
-      // are exactly machine-representable, so the numeric route cannot
-      // fail either: the strong claim is true, and it is what discharges
-      // the marker arm so the derived type is exactly `rational<0..1>`
-      // for an in-carrier argument.
+      // All three results are exactly representable at machine precision.
       partiality: 'total',
-      // H(x) ∈ {0, 1/2, 1} — non-negative wherever H has a value. Every
-      // VALID operand is in the extended-real carrier now, but the sign
-      // channel can be probed before validation settles, so the guard
-      // stays: extended realness, matching the carrier.
+      // Sign inference can run before validation establishes the domain.
       sgn: ([x]) => (x.type.facts.extendedReal ? 'non-negative' : undefined),
       evaluate: ([x], { engine, numericApproximation, expression }) => {
-        // Only mathematics: the NaN arm this handler used to carry is the
-        // generic policy gate's job now (`nanBehavior: 'propagate'`
-        // above), and an off-carrier operand never reaches this handler.
-        //
-        // Under `.N()`, H jumps at 0, as `Sign` does: the exact value of an
-        // exact operand near 0 is used (`exactZeroJumpOperand()`).
+        // Rounding near the jump at zero can select the wrong branch.
         x = exactZeroJumpOperand(x, numericApproximation, expression);
-        if (x.isSame(0)) return engine.Half;
+        if (x.isSame(0))
+          return numericApproximation ? engine.Half.N() : engine.Half;
         if (x.isPositive) return engine.One;
         if (x.isNegative) return engine.Zero;
         return undefined;
@@ -16287,20 +16220,9 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       description:
         'Sign of a number: -1, 0, or 1 for a real; `z/|z|`, the point of the unit circle in its direction, for a complex `z`.',
       complexity: 1200,
-      // The carrier is every point where the sign is defined: the finite
-      // complex plane, and the signed infinities (`Sign(±∞)` = ±1). On the
-      // extended real line the result is exactly {−1, 0, 1}, the
-      // finitely-valued tier WITH its range so type-channel consumers read
-      // the bounds without consulting the sgn handler; off the real line
-      // it is the usual convention `z/|z|` — `Sign(i)` is `i`,
-      // `Sign(3 + 4i)` is `3/5 + 4i/5` — the reading Fungrim (entry
-      // 09c107), SymPy and Mathematica share. `~oo` (a pole, `5/0`) is in
-      // the carrier, as it is for `Floor`, but it has no direction, so
-      // `Sign(~oo)` is `NaN`. The type
-      // handler keeps the sharp ranged tier for a proven extended-real
-      // argument and answers `complex` otherwise, with a `nan` arm where
-      // the argument can be `NaN` or `~oo`.
-      // (Domain-signature doctrine: `docs/ERROR-MODEL.md` §4.)
+      // The sign of a signed infinity is ±1. Complex infinity has no
+      // direction, so its sign is NaN. For extended real inputs the type
+      // handler can narrow the result to the range from −1 to 1.
       signature: '(broadcastable<complex | signed_infinity | ~oo>) -> complex',
       examples: ['[Sign(-3), Sign(0), Sign(3 + 4i)]'],
       parameters: [
@@ -16341,40 +16263,21 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
           context.engine._typeResolver
         );
       },
-      // Explicit: the DERIVED default for this carrier would propagate
-      // already (a finite complex carrier is the mechanical propagate test),
-      // and `Sign(NaN)` must be `NaN` — the conformed §4 behavior. Stated
-      // so the declaration reads without deriving it.
+      // The signature includes infinities, so the default policy would
+      // reject NaN. Explicit propagation gives Sign(NaN) = NaN.
       nanBehavior: 'propagate',
-      // The sign is defined at every point of the carrier except `~oo`, and
-      // its three real values are exactly machine-representable. An operand
-      // that cannot be `~oo` is decided here; `~oo` is not, because under
-      // `.N()` it can be the float of an operand whose exact value is finite
-      // (`1/(√(10⁴⁰ + 1) − 10²⁰)`): the handler reads the exact operand
-      // first and answers `NaN` for a true `~oo`.
+      // An apparent pole under .N() can come from cancellation in a
+      // finite operand, as in 1/(√(10⁴⁰ + 1) − 10²⁰). Let the handler
+      // check the exact operand before treating it as complex infinity.
       definedWhen: ([x]) =>
         x === undefined || couldMatch(x.type.type, COMPLEX_INFINITY_TYPE)
           ? undefined
           : true,
-      // Forwarding the operand's own sign is sound on the carrier and for
-      // a propagated NaN alike: `Sign(x)` and `x` have the same sign
-      // wherever `Sign` has a value, and `Sign(NaN)` is `NaN`, whose sign
-      // IS the operand's (`unsigned`). Unlike `Heaviside` above, no
-      // carrier guard is needed: `Heaviside`'s handler asserts a CONSTANT
-      // claim (`non-negative`) that is wrong off the carrier, while a
-      // DIRECTIONAL answer from the operand's own sign channel
-      // (`positive`/`negative`/`zero`…) already proves the operand is an
-      // extended real — the sign channel answers `unsigned`/`undefined`,
-      // never a direction, for an operand not proven on the real line.
+      // A directional sign already implies an extended real operand.
+      // For NaN the operand's sign is unsigned, as is the result's.
       sgn: ([x]) => x.sgn,
       evaluate: ([x], { engine, numericApproximation, expression }) => {
-        // Only mathematics: the NaN arm this handler used to carry is the
-        // generic policy gate's job now (`nanBehavior: 'propagate'`
-        // above), and an off-carrier operand never reaches this handler.
-        //
-        // Under `.N()`, the sign jumps at 0, and the float of an exact
-        // operand near 0 can have the wrong sign: the exact value of the
-        // operand is used then (`exactZeroJumpOperand()`).
+        // Rounding near zero can change the sign of an exact operand.
         x = exactZeroJumpOperand(x, numericApproximation, expression);
         if (x.isSame(0)) return engine.Zero;
         if (x.isPositive) return engine.One;
@@ -16414,17 +16317,10 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       // computes by name. See `numericCanonicalHandler`.
       canonical: numericCanonicalHandler('Sqrt'),
 
-      // The carrier is every point where the square root has a value —
-      // all of `number` except NaN: the finite complex numbers, the
-      // signed infinities (`√(+∞) = +∞`, `√(−∞) = i·∞ = ~oo`), and
-      // `~oo`: `√(~oo) = ~oo`, because the modulus grows without bound in
-      // every direction of approach, so the value is the point at
-      // infinity (ruled 2026-09-01 — the same modulus rule that gives
-      // `Power(~oo, 1/2) = ~oo`; it reverses the 2026-08-31 choice that
-      // made `~oo` an error here for uniformity with `Sin`). The values
-      // live in `BoxedNumber.sqrt()`, which both routes call. The result
-      // needs the `infinity` arm because `√(−∞)` and `√(~oo)` are `~oo`,
-      // which the signed pair excludes.
+      // The modulus of the root grows without bound in every direction.
+      // Both √(−∞) and √(~oo) give complex infinity, so the result type
+      // must include more than the two signed infinities. Both evaluation
+      // paths use `BoxedNumber.sqrt()`.
       signature: '(broadcastable<complex | infinity>) -> complex | infinity',
       examples: ['[Sqrt(8), Sqrt(-4), N(Sqrt(2))]'],
       parameters: [
@@ -16688,7 +16584,7 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       examples: ['5 - 3 - x'],
       type: subtractTypeHandler,
       canonical: (args, { engine }) => {
-        args = checkNumericArgs(engine, args, { kindHook: 'add' });
+        args = checkNumericArgs(engine, 'Subtract', args);
         if (args.length === 0) return engine.error('missing');
         // Unary `Subtract(x)` folds to `x` through `canonicalAdd`, erasing
         // the operator before the arithmetic evaluate guard can examine the
@@ -18013,6 +17909,12 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         // A selection at each position whose elements cannot be read yet has
         // no value to reject: the application stays held.
         if (isElementwiseWhich(a) || isElementwiseWhich(b)) return undefined;
+        // An operand is read as a point, and then as a list of points.
+        const aSource = operandOfOneWalk(a);
+        const bSource = operandOfOneWalk(b);
+        if (!aSource || !bSource) return undefined;
+        a = aSource;
+        b = bSource;
         const pa = pointOperand(a);
         const pb = pointOperand(b);
         // Point-to-point: the scalar distance.
@@ -18128,434 +18030,49 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
             )),
 
       evaluate: (ops, options) => {
-        const ce = options.engine;
         const decided = decidedFormula(ops, options.expression);
         if (decided !== undefined) return decided.evaluate(options);
-        // One-operand form over an operand that can be absent as a whole
-        // (`missing | list<…>`, a restricted list or a row read): as in
-        // `Sum.evaluate`. The product of an absent collection is `Missing`,
-        // as an operator over `Missing` is (`docs/ERROR-MODEL.md`, "`Missing`
-        // is a result only", rule 3); a present collection is folded below.
-        const resolved = withAbsentableOperandResolved(ops);
-        if (resolved === undefined) return ce.Missing;
-        ops = resolved;
-        if (ops.length === 1) {
-          const refusal = heldTupleReduction(ops[0]);
-          if (refusal !== undefined) return refusal;
-          const restricted = restrictedReduction(
-            'Product',
-            ops[0],
-            options.numericApproximation
-          );
-          if (restricted !== undefined) {
-            if ('value' in restricted) return restricted.value;
-            ops = [restricted.operand];
-          }
-          // The fold below would walk an infinite collection without end.
-          if (ops[0].isCollection && ops[0].isFiniteCollection === false)
-            return undefined;
-        }
-        // EL-4 (revised): see the matching comment in `Sum.evaluate` — an
-        // infinite domain stays symbolic under exact evaluate (`.N()` owns
-        // the truncated numeric path); free bounds/body are never enumerable.
-        const numeric = options.numericApproximation;
-        // A clause with no bounds runs over 1..+∞: see
-        // `withDefaultBigOpBounds`.
-        const bounds = withDefaultBigOpBounds(ce, ops.slice(1));
-        // A bound that names another index of the operator is evaluated as
-        // nested operators (CE-115).
-        const nested = nestDependentLimits('Product', ops[0], bounds, ce);
-        if (nested !== undefined)
-          return nested.evaluate({
-            numericApproximation: numeric,
-            signal: options.signal,
-            _effects: options.effects,
-            _contextStack: options._contextStack,
-            _precisionWindow: options._precisionWindow,
-          });
-        // A limit with only one bound has no value: see `hasOneSidedLimits`.
-        if (hasOneSidedLimits(bounds)) return undefined;
-        const mode = classifyBigopDomain(ops[0], bounds, ce);
-        if (mode === 'absent') return ce.NaN;
-        if (mode === 'numeric') {
-          // A body that does not depend on the index: the limit of cⁿ.
-          const c = constantBigOpOverInfiniteDomain('Product', ops[0], bounds);
-          if (c !== undefined) return numeric ? c.N() : c;
-        }
-        if (mode === 'symbolic') {
-          if (bounds.length === 1) {
-            // Degenerate bounds (`Π_{i=x}^{x}`): one term, no enumeration.
-            const term = degenerateBigOpTerm(ops[0], bounds[0], numeric);
-            // A capture-unsafe decline must NOT fall through: the closed forms
-            // substitute the same way, without a capture guard.
-            if (term === DEGENERATE_CAPTURE_UNSAFE) return undefined;
-            if (term !== undefined) return term;
-            return symbolicProductClosedForm(ops[0], bounds[0], ce);
-          }
+        const operand = reducedOperand('Product', ops, options);
+        if ('value' in operand) return operand.value;
+        const body = operand.operand;
+        // The fold would walk an infinite collection without end.
+        if (
+          ops.length === 1 &&
+          body.isCollection &&
+          body.isFiniteCollection === false
+        )
           return undefined;
-        }
-        if (mode === 'finite' && bounds.length === 1) {
-          // A finite product of rational functions of a free variable that
-          // telescopes: the closed form instead of a fold of all its terms,
-          // whose quotient is not reduced (`finiteTelescopingProduct`).
-          const closed = finiteTelescopingProduct(ops[0], bounds[0], ce);
-          if (closed !== undefined) return numeric ? closed.N() : closed;
-        }
-        if (mode === 'numeric' && !numeric) {
-          // A product whose partial products tend to 0 or to an infinity
-          // has that limit as its value (`divergentInfiniteProduct`).
-          if (bounds.length === 1)
-            return (
-              infiniteProductClosedForm(ops[0], bounds[0], ce) ??
-              divergentInfiniteProduct(ops[0], bounds[0], ce)
-            );
-          return undefined;
-        }
-        if (mode === 'numeric' && numeric) {
-          if (bounds.length === 1) {
-            const limit = divergentInfiniteProduct(ops[0], bounds[0], ce);
-            if (limit !== undefined) return limit.N();
-            const accel = acceleratedInfiniteProduct(ops[0], bounds[0], ce);
-            if (accel !== undefined) return accel;
-          }
-          // Acceleration could not establish convergence (divergent,
-          // oscillating, sign-changing, or non-smoothly decaying factors) —
-          // or the infinite domain is multi-index. The historical fallback
-          // truncated at the iteration limit and returned the PARTIAL
-          // product as if it were the value (`Π n, n=1..∞` answered a huge
-          // finite integer). A truncation whose convergence is unestablished
-          // is a silently wrong number, so stay unevaluated instead
-          // (user-ruled 2026-08-14; the compile-time constant folder guards
-          // against the same hazard).
-          return undefined;
-        }
-        // A capture-unsafe term (`evaluateBigOpTerm` declined) must keep the
-        // WHOLE operator symbolic: `fn` returning null stops the fold, but
-        // the fold's `undefined` result would fall through to the `?? NaN`
-        // below and report a wrong value, so the decline is carried out of
-        // the closure by this flag instead.
-        let captureUnsafe = false;
-        // The number of terms folded, or 1 for a list folded as a whole. A
-        // range with no term has the value of `emptyBigOpValue()`.
-        let terms = 0;
-        const nonFinite = new NonFiniteTerm();
-        // No fold of a whole list exists for a product, so the options that
-        // `Sum` passes (the fold, and with it the numeric-route evaluation of
-        // a body with no indexing set) are not passed here: the body is
-        // evaluated exactly and the factors are numericized one by one.
-        // The product of the terms folded so far. The evaluation of a term, or
-        // the walk to the next one, can assign a variable that it names.
-        const held: Expression[] = [ce.One];
-        let last: Expression = held[0];
-        const endRecord = recordPendingValues(ce, held);
-        const folded = (() => {
-          try {
-            return run(
-              reduceBigOp(
-                ops[0],
-                bounds,
-                (_acc: Expression, x, bindings) => {
-                  const xe = evaluateBigOpTerm(x, bindings, numeric);
-                  if (xe === undefined) {
-                    captureUnsafe = true;
-                    return null;
-                  }
-                  if (numeric)
-                    noteNonFiniteTerm(nonFinite, options.expression, xe, () =>
-                      evaluateBigOpTerm(x, bindings, false)
-                    );
-                  terms += 1;
-                  return (last = held[0] =
-                    productAccumulate(held[0], xe, numeric));
-                },
-                ce.One
-              ),
-              ce._timeRemaining,
-              ce._deadlineFrame
-            );
-          } finally {
-            endRecord?.();
-          }
-        })();
-        const result = folded === last ? held[0] : folded;
-        if (captureUnsafe) return undefined;
-        // If domain is non-enumerable, keep expression unevaluated (symbolic)
-        if (result === NON_ENUMERABLE_DOMAIN) {
-          return undefined; // Return undefined to keep expression symbolic
-        }
-        // No index and a free variable: the product over the evaluated body.
-        if (result instanceof UnindexedBody)
-          return ce._fn('Product', [result.value]);
-        // A body whose value is a tuple: see `RefusedBody`.
-        if (result instanceof RefusedBody) return result.error;
-        // Bounds we cannot walk: surface an error rather than truncate.
-        if (result === NON_ENUMERABLE_BOUNDS)
-          return bigOpBoundsError(ce, bounds);
-        // An indexing set that is not valid gives no result, and `NaN`. It folds
-        // no term too, so this test comes before the empty-range value.
-        if (result === undefined || result === null) return ce.NaN;
-        if (terms === 0 && options.expression !== undefined)
-          return emptyBigOpValue(options.expression, 'Product');
-        // Evaluate the accumulated result to combine numeric factors
-        // After the `await`: the evaluation of the product runs inside the
-        // window, at the working precision.
-        const product = runWithEvaluationEffects(
-          ce,
-          options.effects,
-          () => evaluateFoldOfValues(result, numeric),
-          options._contextStack,
-          options._precisionWindow
+        return evaluateBigOp(
+          'Product',
+          body,
+          ops.slice(1),
+          productFold(options),
+          options
         );
-        if (product === undefined) return ce.NaN;
-        // A factor above the largest double is ±∞ at machine precision, and
-        // `∞ · 0` is NaN. The float of the exact product is used then.
-        if (!numeric) return product;
-        return numericOfFold(ce, options.expression, product, nonFinite);
       },
 
       evaluateAsync: async (ops, options) => {
-        const ce = options.engine;
         const decided = decidedFormula(ops, options.expression);
         if (decided !== undefined)
           return decided.evaluateAsync(awaitedOperandOptions(options));
-        // As in the synchronous handler: a one-operand form over an operand
-        // that can be absent as a whole. The operand is awaited, and it is
-        // evaluated exactly, as in the synchronous handler.
-        const pending = withAbsentableOperandResolvedAsync(ops, (x) =>
-          x.evaluateAsync({
-            signal: options.signal,
-            _effects: options.effects,
-            _contextStack: options._contextStack,
-            _precisionWindow: options._precisionWindow,
-          })
+        const reduced = reducedOperandAsync('Product', ops, options);
+        const operand = 'then' in reduced ? await reduced : reduced;
+        if ('value' in operand) return operand.value;
+        const body = operand.operand;
+        // As in the synchronous handler.
+        if (
+          ops.length === 1 &&
+          body.isCollection &&
+          body.isFiniteCollection === false
+        )
+          return undefined;
+        return evaluateBigOpAsync(
+          'Product',
+          body,
+          ops.slice(1),
+          productFold(options),
+          options
         );
-        if (pending !== undefined) {
-          const resolved = await pending;
-          if (resolved === undefined) return ce.Missing;
-          ops = resolved;
-          const refusal = errorValue(ops[0], { operator: 'Product', index: 1 });
-          if (refusal !== undefined) return refusal;
-        }
-        if (ops.length === 1) {
-          const refusal = heldTupleReduction(ops[0]);
-          if (refusal !== undefined) return refusal;
-          const pendingReduction = restrictedReductionAsync(
-            'Product',
-            ops[0],
-            options
-          );
-          if (pendingReduction !== undefined) {
-            const reduced = await pendingReduction;
-            if ('value' in reduced) return reduced.value;
-            ops = [reduced.operand];
-          }
-          // As in the synchronous handler.
-          if (ops[0].isCollection && ops[0].isFiniteCollection === false)
-            return undefined;
-        }
-        const numeric = options.numericApproximation;
-        // A clause with no bounds runs over 1..+∞, as in the synchronous
-        // handler.
-        const bounds = withDefaultBigOpBounds(ce, ops.slice(1));
-        // A bound that names another index of the operator is evaluated as
-        // nested operators (CE-115).
-        const nested = nestDependentLimits('Product', ops[0], bounds, ce);
-        if (nested !== undefined)
-          return nested.evaluateAsync({
-            numericApproximation: numeric,
-            signal: options.signal,
-            _effects: options.effects,
-            _contextStack: options._contextStack,
-            _precisionWindow: options._precisionWindow,
-          });
-        // A body holding an asynchronous-only application is evaluated per
-        // term with `evaluateBigOpTermAsync`, whose promise the fold yields
-        // to `runAsync`; the synchronous term evaluation cannot run such a
-        // handler and would keep the application unevaluated in every term.
-        // The degenerate one-term case awaits its term the same way; the
-        // closed forms and the accelerated infinite product evaluate terms
-        // synchronously, so for such a body they are declined.
-        const asyncTerms = hasAsyncOnlyApplication(ops[0]);
-        // A limit with only one bound has no value: see `hasOneSidedLimits`.
-        if (hasOneSidedLimits(bounds)) return undefined;
-        {
-          const mode = classifyBigopDomain(ops[0], bounds, ce);
-          if (mode === 'absent') return ce.NaN;
-          if (mode === 'numeric') {
-            // As in the synchronous handler.
-            const c = constantBigOpOverInfiniteDomain(
-              'Product',
-              ops[0],
-              bounds
-            );
-            if (c !== undefined) return numeric ? c.N() : c;
-          }
-          if (mode === 'symbolic') {
-            if (bounds.length === 1) {
-              // Degenerate bounds (`Π_{i=x}^{x}`): one term, no enumeration.
-              const term = degenerateBigOpTerm(ops[0], bounds[0], numeric);
-              // A capture-unsafe decline must NOT fall through: the closed
-              // forms substitute the same way, without a capture guard.
-              if (term === DEGENERATE_CAPTURE_UNSAFE) return undefined;
-              if (term !== undefined)
-                return asyncTerms
-                  ? term.evaluateAsync({
-                      numericApproximation: numeric,
-                      signal: options.signal,
-                      _effects: options.effects,
-                      _contextStack: options._contextStack,
-                      _precisionWindow: options._precisionWindow,
-                    })
-                  : term;
-              if (asyncTerms) return undefined;
-              return symbolicProductClosedForm(ops[0], bounds[0], ce);
-            }
-            return undefined;
-          }
-          // As in the synchronous handler. The closed form reads the body
-          // synchronously, so a body that holds an asynchronous-only
-          // application is left to the fold, which awaits each term.
-          if (mode === 'finite' && bounds.length === 1 && !asyncTerms) {
-            const closed = finiteTelescopingProduct(ops[0], bounds[0], ce);
-            if (closed !== undefined) return numeric ? closed.N() : closed;
-          }
-          if (mode === 'numeric' && asyncTerms) return undefined;
-          if (mode === 'numeric' && !numeric) {
-            // As in the synchronous handler.
-            if (bounds.length === 1)
-              return (
-                infiniteProductClosedForm(ops[0], bounds[0], ce) ??
-                divergentInfiniteProduct(ops[0], bounds[0], ce)
-              );
-            return undefined;
-          }
-          if (mode === 'numeric' && numeric) {
-            if (bounds.length === 1) {
-              const limit = divergentInfiniteProduct(ops[0], bounds[0], ce);
-              if (limit !== undefined) return limit.N();
-              const accel = acceleratedInfiniteProduct(ops[0], bounds[0], ce);
-              if (accel !== undefined) return accel;
-            }
-            // Unestablished convergence stays unevaluated — see the matching
-            // comment in the sync `evaluate` handler above.
-            return undefined;
-          }
-        }
-        // Capture-unsafe decline flag — see the Product sync handler.
-        let captureUnsafe = false;
-        // The number of terms folded, or 1 for a list folded as a whole. A
-        // range with no term has the value of `emptyBigOpValue()`.
-        let terms = 0;
-        // The first factor that is not finite: see the sync handler. The
-        // factors of an asynchronous-only application are not recorded. A
-        // recorded factor whose exact value is infinite decides the result
-        // whatever the other factors are, so the exact evaluation is skipped
-        // only when such a factor exists and the result is not NaN.
-        const nonFinite = new NonFiniteTerm();
-        // The product of the terms folded so far, as in the synchronous handler.
-        const held: Expression[] = [ce.One];
-        let last: Expression = held[0];
-        const accumulate = (xe: Expression | undefined): Expression | null => {
-          if (xe === undefined) {
-            captureUnsafe = true;
-            return null;
-          }
-          terms += 1;
-          return (last = held[0] = productAccumulate(held[0], xe, numeric));
-        };
-        const numericTerm = (
-          x: Expression,
-          bindings: Parameters<typeof evaluateBigOpTerm>[1]
-        ): Expression | undefined => {
-          const xe = evaluateBigOpTerm(x, bindings, numeric);
-          if (numeric)
-            noteNonFiniteTerm(nonFinite, options.expression, xe, () =>
-              evaluateBigOpTerm(x, bindings, false)
-            );
-          return xe;
-        };
-        const endRecord = recordPendingValues(ce, held, {
-          stack: options._contextStack,
-        });
-        const folded = await runAsync(
-          // The terms are evaluated synchronously, and `runAsync`
-          // suspends this handler between time slices: every step must run
-          // with the host capability registry and the context stack (the
-          // scope of the index) this evaluation captured.
-          withEvaluationEffects(
-            ce,
-            options.effects,
-            reduceBigOp(
-              ops[0],
-              bounds,
-              (_acc: Expression, x, bindings) =>
-                asyncTerms
-                  ? evaluateBigOpTermAsync(
-                      x,
-                      bindings,
-                      numeric,
-                      options.signal,
-                      options.effects,
-                      options._contextStack,
-                      options._precisionWindow
-                    ).then((xe) =>
-                      // After the `await`: the accumulation rounds at the
-                      // working precision, so it runs inside the window.
-                      runWithEvaluationEffects(
-                        ce,
-                        options.effects,
-                        () => accumulate(xe),
-                        options._contextStack,
-                        options._precisionWindow
-                      )
-                    )
-                  : accumulate(numericTerm(x, bindings)),
-              ce.One
-            ),
-            options._contextStack,
-            options._precisionWindow
-          ),
-          ce._timeRemaining,
-          options.signal,
-          ce._deadlineFrame
-        ).finally(() => endRecord?.());
-        const result = folded === last ? held[0] : folded;
-        if (captureUnsafe) return undefined;
-        // If domain is non-enumerable, keep expression unevaluated (symbolic)
-        if (result === NON_ENUMERABLE_DOMAIN) {
-          return undefined; // Return undefined to keep expression symbolic
-        }
-        // No index and a free variable: the product over the evaluated body.
-        if (result instanceof UnindexedBody)
-          return ce._fn('Product', [result.value]);
-        // A body whose value is a tuple: see `RefusedBody`.
-        if (result instanceof RefusedBody) return result.error;
-        if (result === NON_ENUMERABLE_BOUNDS)
-          return bigOpBoundsError(ce, bounds);
-        // An indexing set that is not valid gives no result, and `NaN`. It folds
-        // no term too, so this test comes before the empty-range value.
-        if (result === undefined || result === null) return ce.NaN;
-        if (terms === 0 && options.expression !== undefined)
-          return emptyBigOpValue(options.expression, 'Product');
-        // After the `await`: the evaluation of the product runs inside the
-        // window, at the working precision.
-        const product = runWithEvaluationEffects(
-          ce,
-          options.effects,
-          () => evaluateFoldOfValues(result, numeric),
-          options._contextStack,
-          options._precisionWindow
-        );
-        if (product === undefined) return ce.NaN;
-        // The same recovery as the sync handler, with an asynchronous exact
-        // evaluation.
-        if (!numeric) return product;
-        return numericOfFoldAsync(ce, options.expression, product, nonFinite, {
-          signal: options.signal,
-          _effects: options.effects,
-          _contextStack: options._contextStack,
-          _precisionWindow: options._precisionWindow,
-        });
       },
     },
 
@@ -18624,45 +18141,13 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
       },
 
       evaluate: (ops, options) => {
-        let [first, ...rest] = ops;
-        const {
-          engine,
-          numericApproximation,
-          expression,
-          signal,
-          effects,
-          _contextStack,
-          _precisionWindow,
-        } = options;
+        const rest = ops.slice(1);
+        const { engine, numericApproximation, expression } = options;
         const decided = decidedFormula(ops, expression);
         if (decided !== undefined) return decided.evaluate(options);
-        // Arity-1 form over an operand that can be absent as a whole (typed
-        // `missing | list<…>`: a lazy view over a row read of a list of
-        // lists, `Sum(Map(f, At(x, 1)))`, or over a restricted list). `Sum`
-        // holds its operand, and such a view is not finite before its source
-        // is evaluated, so the sum stayed unevaluated. The operand is
-        // evaluated here (`withAbsentableOperandResolved`): the sum of an
-        // absent collection is `Missing`, as `Sum(Missing)` is (an operator
-        // over `Missing`, `docs/ERROR-MODEL.md`, "`Missing` is a result
-        // only", rule 3), and a present collection is summed below.
-        const resolved = withAbsentableOperandResolved([first, ...rest]);
-        if (resolved === undefined) return engine.Missing;
-        first = resolved[0];
-        if (rest.length === 0) {
-          const refusal = heldTupleReduction(first);
-          if (refusal !== undefined) return refusal;
-        }
-        if (rest.length === 0 && first !== undefined) {
-          const restricted = restrictedReduction(
-            'Sum',
-            first,
-            numericApproximation
-          );
-          if (restricted !== undefined) {
-            if ('value' in restricted) return restricted.value;
-            first = restricted.operand;
-          }
-        }
+        const operand = reducedOperand('Sum', ops, options);
+        if ('value' in operand) return operand.value;
+        let first = operand.operand;
         // A view over a source that is not a collection value yet
         // (`Rest(g(3))`) is not known to be finite before it is evaluated:
         // read its value (`readsSumOperandValue()`). (CE-97.1) A view over a
@@ -18678,6 +18163,19 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
           // sum, as it is the value of `Max` or `Reduce` over the view.
           const refusal = errorValue(first, { operator: 'Sum', index: 1 });
           if (refusal !== undefined) return refusal;
+        }
+        // The value read above can be a restriction too (`Rest(f(x))` with
+        // `f(t) = If(t > 0, [1, 2])`), so this step comes after it.
+        if (rest.length === 0 && first !== undefined) {
+          const restricted = restrictedReduction(
+            'Sum',
+            first,
+            numericApproximation
+          );
+          if (restricted !== undefined) {
+            if ('value' in restricted) return restricted.value;
+            first = restricted.operand;
+          }
         }
         // Arity-1 collection-reducer form: Sum(L).
         if (rest.length === 0 && first?.isCollection) {
@@ -18760,149 +18258,11 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         }
 
         // Big-op form: Sum(body, [i, a, b], …).
-        // EL-4 (revised): an infinite (capped) domain is only a truncated
-        // approximation — it has no exact value, so exact `evaluate()` stays
-        // symbolic and `.N()` owns the numeric path. Free (symbolic) bounds
-        // or a body with free variables beyond the index are never
-        // enumerable, under either mode.
-        const numeric = numericApproximation;
-        // A clause with no bounds runs over 1..+∞: see
-        // `withDefaultBigOpBounds`.
-        rest = withDefaultBigOpBounds(engine, rest);
-        // A bound that names another index of the operator is evaluated as
-        // nested operators (CE-115).
-        const nested = nestDependentLimits('Sum', first, rest, engine);
-        if (nested !== undefined)
-          return nested.evaluate({
-            numericApproximation: numeric,
-            signal,
-            _effects: effects,
-            _contextStack,
-            _precisionWindow,
-          });
-        // A limit with only one bound has no value: see `hasOneSidedLimits`.
-        if (hasOneSidedLimits(rest)) return undefined;
-        const mode = classifyBigopDomain(first, rest, engine);
-        if (mode === 'absent') return engine.NaN;
-        if (mode === 'numeric') {
-          // A sum of 0 over an infinite domain is 0.
-          const c = constantBigOpOverInfiniteDomain('Sum', first, rest);
-          if (c !== undefined) return numeric ? c.N() : c;
-        }
-        if (mode === 'symbolic') {
-          if (rest.length === 1) {
-            // Degenerate bounds (`Σ_{i=x}^{x}`): one term, no enumeration.
-            const term = degenerateBigOpTerm(first, rest[0], numeric);
-            // A capture-unsafe decline must NOT fall through: the closed forms
-            // substitute the same way, without a capture guard.
-            if (term === DEGENERATE_CAPTURE_UNSAFE) return undefined;
-            if (term !== undefined) return term;
-            return symbolicSumClosedForm(first, rest[0], engine);
-          }
-          return undefined;
-        }
-        if (mode === 'numeric' && !numeric) {
-          if (rest.length === 1)
-            return (
-              infiniteSumClosedForm(first, rest[0], engine) ??
-              divergentInfiniteSumN(first, rest[0], engine)
-            );
-          return undefined;
-        }
-        // Infinite domain under `.N()`: accelerate with Richardson
-        // extrapolation, which also serves as the convergence check.
-        if (mode === 'numeric' && numeric) {
-          if (rest.length === 1) {
-            const accel =
-              closedFormInfiniteSumN(first, rest[0], engine) ??
-              divergentInfiniteSumN(first, rest[0], engine) ??
-              acceleratedInfiniteSum(first, rest[0], engine);
-            if (accel !== undefined) return accel;
-          }
-          // Acceleration could not establish convergence (divergent,
-          // oscillating, or non-smoothly decaying series) — or the infinite
-          // domain is multi-index. The historical fallback truncated at the
-          // iteration limit and returned the PARTIAL sum as if it were the
-          // value (`Σ i, i=1..∞` answered 50015001, the 10001-term prefix).
-          // A truncation whose convergence is unestablished is a silently
-          // wrong number, so stay unevaluated instead (user-ruled
-          // 2026-08-14; the compile-time constant folder guards against the
-          // same hazard).
-          return undefined;
-        }
-        // Capture-unsafe decline flag — see the Product sync handler.
-        let captureUnsafe = false;
-        // The number of terms folded, or 1 for a list folded as a whole. A
-        // range with no term has the value of `emptyBigOpValue()`.
-        let terms = 0;
-        const nonFinite = new NonFiniteTerm();
-        const total = new SumTerms();
-        const endRecord = recordPendingValues(engine, total.terms);
-        const sumTerms = () =>
-          run(
-            reduceBigOp(
-              first,
-              rest,
-              (acc: SumTerms, x, bindings) => {
-                const term = evaluateBigOpTerm(x, bindings, numeric);
-                if (term === undefined) {
-                  captureUnsafe = true;
-                  return null;
-                }
-                if (numeric)
-                  noteNonFiniteTerm(nonFinite, expression, term, () =>
-                    evaluateBigOpTerm(x, bindings, false)
-                  );
-                terms += 1;
-                return addSumTerm(acc, term, numeric);
-              },
-              total,
-              {
-                // A body that evaluates to a list of machine numbers
-                // (`Sum(PointX(C))`) is summed on its doubles: `machineSum`.
-                foldValue: (collection) => {
-                  const listTotal = machineListTotal(collection);
-                  if (listTotal === undefined) return undefined;
-                  // The whole list is folded at once, and its elements are terms.
-                  terms += 1;
-                  return sumOf(boxMachineTotal(engine, listTotal));
-                },
-                numericApproximation: numeric,
-              }
-            ),
-            engine._timeRemaining,
-            engine._deadlineFrame
-          );
-        let result: ReturnType<typeof sumTerms>;
-        try {
-          result = sumTerms();
-        } finally {
-          endRecord?.();
-        }
-        if (captureUnsafe) return undefined;
-        // Non-enumerable domain: keep the expression symbolic.
-        if (result === NON_ENUMERABLE_DOMAIN) return undefined;
-        // No index and a free variable: the sum over the evaluated body.
-        if (result instanceof UnindexedBody)
-          return engine._fn('Sum', [result.value]);
-        // A body whose value is a tuple: see `RefusedBody`.
-        if (result instanceof RefusedBody) return result.error;
-        // Bounds we cannot walk: surface an error rather than truncate.
-        if (result === NON_ENUMERABLE_BOUNDS)
-          return bigOpBoundsError(engine, rest);
-        // An indexing set that is not valid gives no result, and `NaN`. It folds
-        // no term too, so this test comes before the empty-range value.
-        if (result === undefined || result === null) return engine.NaN;
-        if (terms === 0 && expression !== undefined)
-          return emptyBigOpValue(expression, 'Sum');
-        // Evaluate to combine numeric terms (e.g., 3x + 1 + 2 + 3 → 3x + 6).
-        const sum = finishSum(engine, result, numeric);
-        if (!numeric) return sum;
-        return numericOfFold(engine, expression, sum, nonFinite);
+        return evaluateBigOp('Sum', first, rest, sumFold(options), options);
       },
 
       evaluateAsync: async (ops, options) => {
-        let [first, ...rest] = ops;
+        const rest = ops.slice(1);
         const {
           engine,
           signal,
@@ -18915,39 +18275,10 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
         const decided = decidedFormula(ops, expression);
         if (decided !== undefined)
           return decided.evaluateAsync(awaitedOperandOptions(options));
-        // Arity-1 form over an operand that can be absent as a whole: as in
-        // the synchronous handler. The operand is awaited, and it is
-        // evaluated exactly, as in the synchronous handler.
-        const pending = withAbsentableOperandResolvedAsync(
-          [first, ...rest],
-          (x) =>
-            x.evaluateAsync({
-              signal,
-              _effects: effects,
-              _contextStack,
-              _precisionWindow,
-            })
-        );
-        if (pending !== undefined) {
-          const resolved = await pending;
-          if (resolved === undefined) return engine.Missing;
-          first = resolved[0];
-          const refusal = errorValue(first, { operator: 'Sum', index: 1 });
-          if (refusal !== undefined) return refusal;
-        }
-        if (rest.length === 0) {
-          const refusal = heldTupleReduction(first);
-          if (refusal !== undefined) return refusal;
-        }
-        const pendingReduction =
-          rest.length === 0 && first !== undefined
-            ? restrictedReductionAsync('Sum', first, options)
-            : undefined;
-        if (pendingReduction !== undefined) {
-          const reduced = await pendingReduction;
-          if ('value' in reduced) return reduced.value;
-          first = reduced.operand;
-        }
+        const reduced = reducedOperandAsync('Sum', ops, options);
+        const operand = 'then' in reduced ? await reduced : reduced;
+        if ('value' in operand) return operand.value;
+        let first = operand.operand;
         // A view over a source that is not a collection value yet: as in the
         // synchronous handler. (CE-97.1)
         if (
@@ -18965,6 +18296,16 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
           );
           const refusal = errorValue(first, { operator: 'Sum', index: 1 });
           if (refusal !== undefined) return refusal;
+        }
+        // As in the synchronous handler, after the value of a view is read.
+        const pendingReduction =
+          rest.length === 0 && first !== undefined
+            ? restrictedReductionAsync('Sum', first, options)
+            : undefined;
+        if (pendingReduction !== undefined) {
+          const reduced = await pendingReduction;
+          if ('value' in reduced) return reduced.value;
+          first = reduced.operand;
         }
         // Arity-1 collection-reducer form: Sum(L). A literal collection
         // whose elements hold an asynchronous-only application is evaluated
@@ -19101,205 +18442,13 @@ export const ARITHMETIC_LIBRARY: SymbolDefinitions[] = [
           });
         }
 
-        const numeric = numericApproximation;
-        // Per-term asynchronous evaluation for a body holding an
-        // asynchronous-only application — see the `Product` handler.
-        const asyncTerms = hasAsyncOnlyApplication(first);
-        // A clause with no bounds runs over 1..+∞, as in the synchronous
-        // handler.
-        rest = withDefaultBigOpBounds(engine, rest);
-        // A bound that names another index of the operator is evaluated as
-        // nested operators (CE-115).
-        const nested = nestDependentLimits('Sum', first, rest, engine);
-        if (nested !== undefined)
-          return nested.evaluateAsync({
-            numericApproximation: numeric,
-            signal,
-            _effects: effects,
-            _contextStack,
-            _precisionWindow,
-          });
-        // A limit with only one bound has no value: see `hasOneSidedLimits`.
-        if (hasOneSidedLimits(rest)) return undefined;
-        {
-          const mode = classifyBigopDomain(first, rest, engine);
-          if (mode === 'absent') return engine.NaN;
-          if (mode === 'numeric') {
-            // As in the synchronous handler.
-            const c = constantBigOpOverInfiniteDomain('Sum', first, rest);
-            if (c !== undefined) return numeric ? c.N() : c;
-          }
-          if (mode === 'symbolic') {
-            if (rest.length === 1) {
-              // Degenerate bounds (`Σ_{i=x}^{x}`): one term, no enumeration.
-              const term = degenerateBigOpTerm(first, rest[0], numeric);
-              // A capture-unsafe decline must NOT fall through: the closed
-              // forms substitute the same way, without a capture guard.
-              if (term === DEGENERATE_CAPTURE_UNSAFE) return undefined;
-              if (term !== undefined)
-                return asyncTerms
-                  ? term.evaluateAsync({
-                      numericApproximation: numeric,
-                      signal,
-                      _effects: effects,
-                      _contextStack,
-                      _precisionWindow,
-                    })
-                  : term;
-              if (asyncTerms) return undefined;
-              return symbolicSumClosedForm(first, rest[0], engine);
-            }
-            return undefined;
-          }
-          if (mode === 'numeric' && asyncTerms) return undefined;
-          if (mode === 'numeric' && !numeric) {
-            if (rest.length === 1)
-              return (
-                infiniteSumClosedForm(first, rest[0], engine) ??
-                divergentInfiniteSumN(first, rest[0], engine)
-              );
-            return undefined;
-          }
-          if (mode === 'numeric' && numeric) {
-            if (rest.length === 1) {
-              const accel =
-                closedFormInfiniteSumN(first, rest[0], engine) ??
-                divergentInfiniteSumN(first, rest[0], engine) ??
-                acceleratedInfiniteSum(first, rest[0], engine);
-              if (accel !== undefined) return accel;
-            }
-            // Unestablished convergence stays unevaluated — see the matching
-            // comment in the sync `evaluate` handler above.
-            return undefined;
-          }
-        }
-        // Capture-unsafe decline flag — see the Product sync handler.
-        let captureUnsafe = false;
-        // The number of terms folded, or 1 for a list folded as a whole. A
-        // range with no term has the value of `emptyBigOpValue()`.
-        let terms = 0;
-        // The first term that is not finite: see the `Product` handler.
-        const nonFinite = new NonFiniteTerm();
-        const accumulate = (
-          acc: SumTerms,
-          term: Expression | undefined
-        ): SumTerms | null => {
-          if (term === undefined) {
-            captureUnsafe = true;
-            return null;
-          }
-          terms += 1;
-          return addSumTerm(acc, term, numeric);
-        };
-        const numericTerm = (
-          x: Expression,
-          bindings: Parameters<typeof evaluateBigOpTerm>[1]
-        ): Expression | undefined => {
-          const term = evaluateBigOpTerm(x, bindings, numeric);
-          if (numeric)
-            noteNonFiniteTerm(nonFinite, expression, term, () =>
-              evaluateBigOpTerm(x, bindings, false)
-            );
-          return term;
-        };
-        const total = new SumTerms();
-        const endRecord = recordPendingValues(engine, total.terms, {
-          stack: _contextStack,
-        });
-        const sumTerms = () =>
-          runAsync(
-            // The terms are evaluated synchronously, and `runAsync`
-            // suspends this handler between time slices: every step must run
-            // with the host capability registry and the context stack (the
-            // scope of the index) this evaluation captured.
-            withEvaluationEffects(
-              engine,
-              effects,
-              reduceBigOp(
-                first,
-                rest,
-                (acc: SumTerms, x, bindings) =>
-                  asyncTerms
-                    ? evaluateBigOpTermAsync(
-                        x,
-                        bindings,
-                        numeric,
-                        signal,
-                        effects,
-                        _contextStack,
-                        _precisionWindow
-                      ).then((term) =>
-                        // After the `await`: the accumulation rounds at the
-                        // working precision, so it runs inside the window.
-                        runWithEvaluationEffects(
-                          engine,
-                          effects,
-                          () => accumulate(acc, term),
-                          _contextStack,
-                          _precisionWindow
-                        )
-                      )
-                    : accumulate(acc, numericTerm(x, bindings)),
-                total,
-                {
-                  // The same fold as the synchronous handler, so that both
-                  // answer the same value for a body that is a list of machine
-                  // numbers.
-                  foldValue: (collection) => {
-                    const listTotal = machineListTotal(collection);
-                    if (listTotal === undefined) return undefined;
-                    // The whole list is folded at once, and its elements are terms.
-                    terms += 1;
-                    return sumOf(boxMachineTotal(engine, listTotal));
-                  },
-                  numericApproximation: numeric,
-                }
-              ),
-              _contextStack,
-              _precisionWindow
-            ),
-            engine._timeRemaining,
-            signal,
-            engine._deadlineFrame
-          );
-        let result: Awaited<ReturnType<typeof sumTerms>>;
-        try {
-          result = await sumTerms();
-        } finally {
-          endRecord?.();
-        }
-        if (captureUnsafe) return undefined;
-        if (result === NON_ENUMERABLE_DOMAIN) return undefined;
-        // No index and a free variable: the sum over the evaluated body.
-        if (result instanceof UnindexedBody)
-          return engine._fn('Sum', [result.value]);
-        // A body whose value is a tuple: see `RefusedBody`.
-        if (result instanceof RefusedBody) return result.error;
-        if (result === NON_ENUMERABLE_BOUNDS)
-          return bigOpBoundsError(engine, rest);
-        // An indexing set that is not valid gives no result, and `NaN`. It folds
-        // no term too, so this test comes before the empty-range value.
-        if (result === undefined || result === null) return engine.NaN;
-        if (terms === 0 && expression !== undefined)
-          return emptyBigOpValue(expression, 'Sum');
-        // After the `await`: the correction of the accumulator rounds at the
-        // working precision, so it runs inside the window.
-        const sum = runWithEvaluationEffects(
-          engine,
-          effects,
-          () => finishSum(engine, result, numeric),
-          _contextStack,
-          _precisionWindow
+        return evaluateBigOpAsync(
+          'Sum',
+          first,
+          rest,
+          sumFold(options),
+          options
         );
-        // The same recovery as the synchronous handler, with an asynchronous
-        // exact evaluation.
-        if (!numeric) return sum;
-        return numericOfFoldAsync(engine, expression, sum, nonFinite, {
-          signal,
-          _effects: effects,
-          _contextStack,
-          _precisionWindow,
-        });
       },
     },
 
@@ -19402,7 +18551,12 @@ function divergentInfiniteSumN(
   if (!index || !lower || !upper) return undefined;
   if (!(upper.isInfinity === true && upper.isPositive === true))
     return undefined;
-  return divergentInfiniteSum(body, index, lower, ce);
+  return divergentInfiniteSum(
+    foldZeroProducts(body, isSymbol(index) ? [index.symbol] : []),
+    index,
+    lower,
+    ce
+  );
 }
 
 /**
@@ -19964,6 +19118,473 @@ function noteNonFiniteTerm(
       : 'overflow';
 }
 
+/** An answer that ends the evaluation of a `Sum` or a `Product`. The value
+ * `undefined` keeps the operator as it is written. */
+type BigOpAnswer = { value: Expression | undefined };
+
+type ReducedOperand = BigOpAnswer | { operand: Expression };
+
+/**
+ * The first operand of a `Sum` or a `Product`, or the value of the operator
+ * when that operand decides it. An operator with indexing sets keeps its body.
+ *
+ * The operand of the form with no indexing set can be absent as a whole (typed
+ * `missing | list<…>`: a lazy view over a row read of a list of lists,
+ * `Sum(Map(f, At(x, 1)))`, or over a restricted list). The operator holds its
+ * operand, and such a view is not finite before its source is evaluated, so
+ * the sum stayed unevaluated. The operand is evaluated here: the sum of an
+ * absent collection is `Missing`, as `Sum(Missing)` is (an operator over
+ * `Missing`, `docs/ERROR-MODEL.md`, "`Missing` is a result only", rule 3), and
+ * the caller folds a present collection.
+ *
+ * A collection under a condition is reduced here for a `Product` only
+ * (`restrictedReduction()`). The handler of `Sum` reads the value of a view
+ * first, and that value can be a restriction too.
+ */
+function reducedOperand(
+  kind: 'Sum' | 'Product',
+  ops: ReadonlyArray<Expression>,
+  options: EvaluateHandlerOptions
+): ReducedOperand {
+  const resolved = withAbsentableOperandResolved(ops);
+  if (resolved === undefined) return { value: options.engine.Missing };
+  const operand = resolved[0];
+  if (ops.length !== 1) return { operand };
+  const refusal = heldTupleReduction(operand);
+  if (refusal !== undefined) return { value: refusal };
+  if (kind === 'Sum') return { operand };
+  return (
+    restrictedReduction(kind, operand, options.numericApproximation) ?? {
+      operand,
+    }
+  );
+}
+
+/**
+ * `reducedOperand()` for an asynchronous evaluation. The operand is awaited,
+ * and it is evaluated exactly, as in the synchronous form.
+ *
+ * The result is a promise only when there is something to wait for. The caller
+ * must not `await` another result: the code after an `await` runs outside the
+ * context of the evaluation (the scope of the index), and the closed forms
+ * need that context.
+ */
+function reducedOperandAsync(
+  kind: 'Sum' | 'Product',
+  ops: ReadonlyArray<Expression>,
+  options: EvaluateHandlerOptions
+): ReducedOperand | Promise<ReducedOperand> {
+  const reduced = (operand: Expression) => {
+    if (ops.length !== 1) return { operand };
+    const refusal = heldTupleReduction(operand);
+    if (refusal !== undefined) return { value: refusal };
+    if (kind === 'Sum') return { operand };
+    return restrictedReductionAsync(kind, operand, options) ?? { operand };
+  };
+  const pending = withAbsentableOperandResolvedAsync(ops, (x) =>
+    x.evaluateAsync(
+      awaitedOperandOptions(options, { numericApproximation: undefined })
+    )
+  );
+  if (pending === undefined) return reduced(ops[0]);
+  return pending.then((resolved) => {
+    if (resolved === undefined) return { value: options.engine.Missing };
+    const refusal = errorValue(resolved[0], { operator: kind, index: 1 });
+    return refusal === undefined ? reduced(resolved[0]) : { value: refusal };
+  });
+}
+
+/**
+ * How `Sum` and `Product` combine their terms. The accumulator is an object
+ * that each step changes, because the evaluation of a term, or the walk to the
+ * next one, can assign a variable that a waiting value names: `waiting` is the
+ * list of these values (`recordPendingValues()`).
+ */
+interface BigOpFold<T> {
+  accumulator: T;
+  waiting: Expression[];
+  add: (acc: T, term: Expression) => T;
+  finish: (acc: T) => Expression;
+  /** Folds a list as a whole, or answers `undefined` (`reduceBigOp()`). */
+  foldList?: (list: Expression) => T | undefined;
+}
+
+function sumFold({
+  engine: ce,
+  numericApproximation,
+}: EvaluateHandlerOptions): BigOpFold<SumTerms> {
+  const accumulator = new SumTerms();
+  return {
+    accumulator,
+    waiting: accumulator.terms,
+    add: (acc, term) => addSumTerm(acc, term, numericApproximation),
+    finish: (acc) => finishSum(ce, acc, numericApproximation),
+    // A body that evaluates to a list of machine numbers (`Sum(PointX(C))`) is
+    // summed on its doubles: `machineSum`.
+    foldList: (list) => {
+      const total = machineListTotal(list);
+      return total === undefined
+        ? undefined
+        : sumOf(boxMachineTotal(ce, total));
+    },
+  };
+}
+
+/** The accumulator is a list of one value, the product of the terms so far.
+ * No fold of a whole list exists for a product. */
+function productFold({
+  engine: ce,
+  numericApproximation,
+}: EvaluateHandlerOptions): BigOpFold<Expression[]> {
+  const accumulator: Expression[] = [ce.One];
+  return {
+    accumulator,
+    waiting: accumulator,
+    add: (acc, term) => {
+      acc[0] = productAccumulate(acc[0], term, numericApproximation);
+      return acc;
+    },
+    finish: (acc) => evaluateFoldOfValues(acc[0], numericApproximation),
+  };
+}
+
+/**
+ * The value of a `Sum` or a `Product` that needs no fold of its terms, or
+ * `undefined` when its terms must be folded. `bounds` are the indexing sets.
+ *
+ * An infinite domain has no exact value from a fold, which would only give an
+ * approximation: `evaluate()` gives a closed form or keeps the operator, and
+ * `N()` extrapolates. Free (symbolic) bounds, or a body with free variables
+ * beyond the index, are never enumerable, under either mode.
+ *
+ * With `asyncTerms`, the body holds an asynchronous-only application. The
+ * closed forms and the extrapolation evaluate terms synchronously, which would
+ * keep that application unevaluated, so they are not tried (a body that does
+ * not depend on the index still has its constant value). A `term` in the
+ * answer must be awaited.
+ */
+function bigOpWithoutFold(
+  kind: 'Sum' | 'Product',
+  body: Expression,
+  bounds: ReadonlyArray<Expression>,
+  numeric: boolean | undefined,
+  asyncTerms: boolean,
+  ce: ComputeEngine
+): BigOpAnswer | { term: Expression } | undefined {
+  const unevaluated = { value: undefined };
+  // A limit with only one bound has no value: see `hasOneSidedLimits`.
+  if (hasOneSidedLimits(bounds)) return unevaluated;
+  const mode = classifyBigopDomain(body, bounds, ce);
+  if (mode === 'absent') return { value: ce.NaN };
+  const limits = bounds.length === 1 ? bounds[0] : undefined;
+
+  if (mode === 'symbolic') {
+    if (limits === undefined) return unevaluated;
+    // Degenerate bounds (`Σ_{i=x}^{x}`): one term, no enumeration.
+    const term = degenerateBigOpTerm(body, limits, numeric);
+    // A capture-unsafe decline must NOT fall through: the closed forms
+    // substitute the same way, without a capture guard.
+    if (term === DEGENERATE_CAPTURE_UNSAFE) return unevaluated;
+    if (term !== undefined) return asyncTerms ? { term } : { value: term };
+    if (asyncTerms) return unevaluated;
+    const closedForm =
+      kind === 'Sum' ? symbolicSumClosedForm : symbolicProductClosedForm;
+    return { value: closedForm(body, limits, ce) };
+  }
+
+  if (mode === 'finite') {
+    // A finite product of rational functions of a free variable that
+    // telescopes: the closed form instead of a fold of all its terms, whose
+    // quotient is not reduced (`finiteTelescopingProduct`).
+    if (kind === 'Sum' || limits === undefined || asyncTerms) return undefined;
+    const closed = finiteTelescopingProduct(body, limits, ce);
+    if (closed === undefined) return undefined;
+    return { value: numeric ? closed.N() : closed };
+  }
+
+  // The domain is infinite. A body that does not depend on the index: a sum of
+  // 0 is 0, and a product is the limit of cⁿ.
+  const constant = constantBigOpOverInfiniteDomain(kind, body, bounds);
+  if (constant !== undefined)
+    return { value: numeric ? constant.N() : constant };
+  if (limits === undefined || asyncTerms) return unevaluated;
+
+  // When no convergence is established (a divergent, oscillating or
+  // non-smoothly decaying series), the value is `undefined`. A fold cut at the
+  // iteration limit would give a partial sum as if it were the value
+  // (`Σ i, i=1..∞` answered 50015001), a silently wrong number (user decision
+  // 2026-08-14; the compile-time constant folder guards against the same
+  // hazard).
+  if (kind === 'Sum')
+    return {
+      value: numeric
+        ? (closedFormInfiniteSumN(body, limits, ce) ??
+          divergentInfiniteSumN(body, limits, ce) ??
+          acceleratedInfiniteSum(body, limits, ce))
+        : (infiniteSumClosedForm(body, limits, ce) ??
+          divergentInfiniteSumN(body, limits, ce)),
+    };
+  // A product whose partial products tend to 0 or to an infinity has that
+  // limit as its value (`divergentInfiniteProduct`).
+  return {
+    value: numeric
+      ? (divergentInfiniteProduct(body, limits, ce)?.N() ??
+        acceleratedInfiniteProduct(body, limits, ce))
+      : (infiniteProductClosedForm(body, limits, ce) ??
+        divergentInfiniteProduct(body, limits, ce)),
+  };
+}
+
+/** The state of the fold of the terms of a `Sum` or a `Product`: the part that
+ * the synchronous and the asynchronous evaluation share. */
+class BigOpTerms<T> {
+  readonly nonFinite = new NonFiniteTerm();
+  /** A term cannot be evaluated without the capture of a variable
+   * (`evaluateBigOpTerm()` declined): the WHOLE operator is kept. The fold
+   * then ends with no result, as it does for an indexing set that is not
+   * valid, whose value is `NaN`: this flag tells the two apart. */
+  private captureUnsafe = false;
+  /** The number of terms folded, or 1 for a list folded as a whole. */
+  private count = 0;
+
+  constructor(
+    private readonly kind: 'Sum' | 'Product',
+    private readonly fold: BigOpFold<T>,
+    private readonly options: EvaluateHandlerOptions
+  ) {}
+
+  /** The last argument of `reduceBigOp()`. */
+  get foldOptions(): Parameters<typeof reduceBigOp<T>>[4] {
+    const { foldList } = this.fold;
+    if (foldList === undefined) return undefined;
+    return {
+      foldValue: (list) => {
+        const folded = foldList(list);
+        if (folded !== undefined) this.count += 1;
+        return folded;
+      },
+      numericApproximation: this.options.numericApproximation,
+    };
+  }
+
+  evaluate(
+    body: Expression,
+    bindings: Parameters<typeof evaluateBigOpTerm>[1]
+  ): Expression | undefined {
+    const { numericApproximation: numeric, expression } = this.options;
+    const term = evaluateBigOpTerm(body, bindings, numeric);
+    if (numeric)
+      noteNonFiniteTerm(this.nonFinite, expression, term, () =>
+        evaluateBigOpTerm(body, bindings, false)
+      );
+    return term;
+  }
+
+  add(acc: T, term: Expression | undefined): T | null {
+    if (term === undefined) {
+      this.captureUnsafe = true;
+      return null;
+    }
+    this.count += 1;
+    return this.fold.add(acc, term);
+  }
+
+  /** The value of the operator for the result of `reduceBigOp()`. The caller
+   * handles an `UnindexedBody` (`unindexedReduction()`), whose reduction is
+   * awaited on the asynchronous route. */
+  value(
+    result:
+      | T
+      | null
+      | undefined
+      | typeof NON_ENUMERABLE_DOMAIN
+      | typeof NON_ENUMERABLE_BOUNDS
+      | DecidedReduction,
+    bounds: ReadonlyArray<Expression>
+  ): BigOpAnswer | { folded: Expression } {
+    const { engine: ce, expression } = this.options;
+    if (this.captureUnsafe) return { value: undefined };
+    if (result === NON_ENUMERABLE_DOMAIN) return { value: undefined };
+    if (result instanceof DecidedReduction) return { value: result.value };
+    // Bounds we cannot walk: surface an error rather than truncate.
+    if (result === NON_ENUMERABLE_BOUNDS)
+      return { value: bigOpBoundsError(ce, bounds) };
+    // An indexing set that is not valid gives no result, and `NaN`. It folds
+    // no term too, so this test comes before the empty-range value.
+    if (result === undefined || result === null) return { value: ce.NaN };
+    if (this.count === 0 && expression !== undefined)
+      return { value: emptyBigOpValue(expression, this.kind) };
+    // The accumulated terms are combined (`3x + 1 + 2 + 3` is `3x + 6`). After
+    // an `await`, this must run inside the window, at the working precision.
+    return {
+      folded: runWithEvaluationEffects(
+        ce,
+        this.options.effects,
+        () => this.fold.finish(result as T),
+        this.options._contextStack,
+        this.options._precisionWindow
+      ),
+    };
+  }
+}
+
+/** The value of a `Sum` or a `Product` of `body` over the indexing sets
+ * `clauses`, or `undefined` when the operator stays as it is written. */
+function evaluateBigOp<T>(
+  kind: 'Sum' | 'Product',
+  body: Expression,
+  clauses: ReadonlyArray<Expression>,
+  fold: BigOpFold<T>,
+  options: EvaluateHandlerOptions
+): Expression | undefined {
+  const { engine: ce, numericApproximation: numeric, expression } = options;
+  // A clause with no bounds runs over 1..+∞.
+  const bounds = withDefaultBigOpBounds(ce, clauses);
+  // A bound that names another index of the operator is evaluated as nested
+  // operators (CE-115).
+  const nested = nestDependentLimits(kind, body, bounds, ce);
+  if (nested !== undefined)
+    return nested.evaluate(awaitedOperandOptions(options));
+  const answer = bigOpWithoutFold(kind, body, bounds, numeric, false, ce);
+  if (answer !== undefined)
+    return 'term' in answer ? answer.term : answer.value;
+
+  const terms = new BigOpTerms(kind, fold, options);
+  const endRecord = recordPendingValues(ce, fold.waiting);
+  let result: Parameters<typeof terms.value>[0] | UnindexedBody;
+  try {
+    result = run(
+      reduceBigOp(
+        body,
+        bounds,
+        (acc: T, x, bindings) => terms.add(acc, terms.evaluate(x, bindings)),
+        fold.accumulator,
+        terms.foldOptions
+      ),
+      ce._timeRemaining,
+      ce._deadlineFrame
+    );
+  } finally {
+    endRecord?.();
+  }
+  // No index and a free variable: the operator over the evaluated body.
+  if (result instanceof UnindexedBody)
+    return unindexedReduction(
+      kind,
+      result.value,
+      restrictedReduction(kind, result.value, numeric)
+    );
+  const value = terms.value(result, bounds);
+  if ('value' in value) return value.value;
+  // A term above the largest double is ±∞ at machine precision, and `∞ · 0` is
+  // NaN. The float of the exact value is used then.
+  if (!numeric) return value.folded;
+  return numericOfFold(ce, expression, value.folded, terms.nonFinite);
+}
+
+/**
+ * `evaluateBigOp()` for an asynchronous evaluation.
+ *
+ * A body that holds an asynchronous-only application is evaluated per term with
+ * `evaluateBigOpTermAsync()`, whose promise the fold yields to `runAsync()`.
+ * The terms of such a body are not recorded in `nonFinite`. A recorded term
+ * whose exact value is infinite decides the result whatever the other terms
+ * are, so the exact evaluation is skipped only when such a term exists and the
+ * result is not NaN.
+ */
+async function evaluateBigOpAsync<T>(
+  kind: 'Sum' | 'Product',
+  body: Expression,
+  clauses: ReadonlyArray<Expression>,
+  fold: BigOpFold<T>,
+  options: EvaluateHandlerOptions
+): Promise<Expression | undefined> {
+  const {
+    engine: ce,
+    numericApproximation: numeric,
+    expression,
+    signal,
+    effects,
+    _contextStack,
+    _precisionWindow,
+  } = options;
+  const awaited = awaitedOperandOptions(options);
+  const bounds = withDefaultBigOpBounds(ce, clauses);
+  const nested = nestDependentLimits(kind, body, bounds, ce);
+  if (nested !== undefined) return nested.evaluateAsync(awaited);
+  const asyncTerms = hasAsyncOnlyApplication(body);
+  const answer = bigOpWithoutFold(kind, body, bounds, numeric, asyncTerms, ce);
+  if (answer !== undefined)
+    return 'term' in answer ? answer.term.evaluateAsync(awaited) : answer.value;
+
+  const terms = new BigOpTerms(kind, fold, options);
+  const step = (
+    acc: T,
+    x: Expression,
+    bindings: Parameters<typeof evaluateBigOpTerm>[1]
+  ) => {
+    if (!asyncTerms) return terms.add(acc, terms.evaluate(x, bindings));
+    return evaluateBigOpTermAsync(
+      x,
+      bindings,
+      numeric,
+      signal,
+      effects,
+      _contextStack,
+      _precisionWindow
+    ).then((term) =>
+      // After the `await`: the accumulation rounds at the working precision,
+      // so it runs inside the window.
+      runWithEvaluationEffects(
+        ce,
+        effects,
+        () => terms.add(acc, term),
+        _contextStack,
+        _precisionWindow
+      )
+    );
+  };
+  const endRecord = recordPendingValues(ce, fold.waiting, {
+    stack: _contextStack,
+  });
+  let result: Parameters<typeof terms.value>[0] | UnindexedBody;
+  try {
+    result = await runAsync(
+      // `runAsync` suspends this evaluation between time slices: every step
+      // must run with the host capability registry and the context stack (the
+      // scope of the index) that this evaluation captured.
+      withEvaluationEffects(
+        ce,
+        effects,
+        reduceBigOp(body, bounds, step, fold.accumulator, terms.foldOptions),
+        _contextStack,
+        _precisionWindow
+      ),
+      ce._timeRemaining,
+      signal,
+      ce._deadlineFrame
+    );
+  } finally {
+    endRecord?.();
+  }
+  if (result instanceof UnindexedBody)
+    return unindexedReduction(
+      kind,
+      result.value,
+      await restrictedReductionAsync(kind, result.value, options)
+    );
+  const value = terms.value(result, bounds);
+  if ('value' in value) return value.value;
+  if (!numeric) return value.folded;
+  return numericOfFoldAsync(
+    ce,
+    expression,
+    value.folded,
+    terms.nonFinite,
+    awaited
+  );
+}
+
 /**
  * The numeric value of a `Sum` or `Product` fold: `value`, or the float of
  * the exact value of `expression` when `value` is NaN or infinite and a term
@@ -20453,6 +20074,10 @@ function processMinMaxItem(
   if (isAbsentSymbol(item)) return [ce.Missing, []];
   if (isAbsentValue(item)) return [ce.NaN, []];
 
+  // A collection under a condition that is not decided stays in the result as
+  // a whole: its extremum is `Missing` where the condition fails.
+  if (wholeRestriction(item)) return [undefined, [item]];
+
   // A tuple is a value, not a collection: an extremum refuses it at any
   // depth (`Max([(1, 2)])`), with the error that `evaluateMinMax` gives for a
   // tuple operand.
@@ -20652,6 +20277,7 @@ function processMinMaxItem(
         }
         if (val.isNaN) {
           sawNaN = true;
+          rest.push(...others);
           continue;
         }
         result = foldExtremumValue(val, result, rest, upper);
@@ -20659,7 +20285,7 @@ function processMinMaxItem(
       rest.push(...others);
     }
     if (sawMissing) return [ce.Missing, []];
-    if (sawNaN) return [ce.NaN, []];
+    if (sawNaN) return [ce.NaN, rest.filter((x) => wholeRestriction(x))];
     if (enumerationDeclinedAfterWalk(item, walked)) return [undefined, [item]];
     return [result, rest];
   }
@@ -21315,6 +20941,7 @@ function* minMaxSteps(
       }
       if (val.isNaN) {
         sawNaN = true;
+        rest.push(...others);
         continue;
       }
       result = foldExtremumValue(val, result, rest, upper);
@@ -21322,7 +20949,12 @@ function* minMaxSteps(
     rest.push(...others);
   }
   if (sawMissing) return ce.Missing;
-  if (sawNaN) return ce.NaN;
+  if (sawNaN) {
+    // `Missing` outranks `NaN`, so a `NaN` beside a collection that can become
+    // absent does not decide the result.
+    const held = rest.filter((x) => wholeRestriction(x));
+    return held.length === 0 ? ce.NaN : ce._fn(mode, [ce.NaN, ...held]);
+  }
 
   if (rest.length > 0)
     return ce.expr(result ? [mode, result, ...rest] : [mode, ...rest]);
@@ -21593,7 +21225,7 @@ function evaluateGcdLcm(
   // is what it produced before strings became collections
   // (`docs/STRING_ROADMAP.md`, design constraint 5).
   const expandable = (x: Expression): boolean =>
-    x.isCollection === true && !isTextAtom(x);
+    x.isCollection === true && !isTextAtom(x) && !wholeRestriction(x);
   if (ops.some(expandable)) {
     let ok = true;
     let current: Expression[] = [...ops];
@@ -21632,7 +21264,15 @@ function evaluateGcdLcm(
   // question, which `docs/ERROR-MODEL.md` §1 forbids. GCD/LCM take a numeric
   // carrier and answer a number, which is the condition for the derived
   // `propagate` NaN policy of §4.
-  if (ops.some((x) => x.isNaN === true)) return ce.NaN;
+  //
+  // An absent operand or element outranks it (`docs/ERROR-MODEL.md`, "`Missing`
+  // is a result only"), so a `NaN` beside a collection that can become absent
+  // does not decide the result.
+  if (ops.some(isAbsentSymbol)) return ce.Missing;
+  if (ops.some((x) => x.isNaN === true)) {
+    const held = ops.filter((x) => wholeRestriction(x));
+    return held.length === 0 ? ce.NaN : ce._fn(mode, [ce.NaN, ...held]);
+  }
 
   // Exactness contract: an inexact (float) argument numericizes, like
   // `cos(5.1) → 0.377`. GCD/LCM of non-integer reals fold via the tolerant
@@ -21727,27 +21367,22 @@ function divideOutsideDoubleRange(
 ): Expression | undefined {
   if (written?.length !== 2 || bignumPreferred(ce)) return undefined;
   if (!isNumber(operands[0]) || !isNumber(operands[1])) return undefined;
-  // A parameter holds the float of its argument, which can have underflowed or
-  // overflowed: in `(u ↦ u / e^{-790})(e^{-800})`, `u` holds 0. The recorded
-  // argument is read in its place, everywhere in the operand. When that is not
-  // possible, or when a parameter or a local with such a float has no recorded
-  // argument, the value of the operand is not known. An operand in the double
-  // range has its value already.
-  const originals: Expression[] = [];
-  for (const [i, x] of written.entries()) {
-    if (!isOutsideDoubleRange(operands[i]) || !isTransitivelyPure(x)) {
-      originals.push(x);
-      continue;
-    }
-    const source = exactSourceOf(x);
-    if (source === undefined || readsLocalOutsideDoubleRange(source))
-      return undefined;
-    // The exact value of a recorded argument is computed once for each call.
-    originals.push(source === x ? x : (rereadValueOf(x) ?? source));
-  }
+  // A parameter or a local can hold a float that underflowed or overflowed: in
+  // `(u ↦ u / e^{-790})(v)`, `u` can hold 0 for `e^{-800}`. The value of the
+  // operand is then not known. An operand in the double range has its value
+  // already.
+  if (
+    written.some(
+      (x, i) =>
+        isOutsideDoubleRange(operands[i]) &&
+        isTransitivelyPure(x) &&
+        readsLocalOutsideDoubleRange(x)
+    )
+  )
+    return undefined;
   const values = operands.map((x, i) =>
     canReadAgain(written, i)
-      ? valueOutsideDoubleRange(ce, originals[i], x)
+      ? valueOutsideDoubleRange(ce, written[i], x)
       : undefined
   );
   if (values.every((x) => x === undefined)) return undefined;
@@ -21756,7 +21391,7 @@ function divideOutsideDoubleRange(
     if (values[i] !== undefined || !(x.isSame(0) || x.isFinite !== true))
       continue;
     // A division by 0 is the usual one, which gives `~oo`.
-    if ((i === 1 && x.isSame(0)) || !isTrueZeroOrInfinity(originals, i))
+    if ((i === 1 && x.isSame(0)) || !isTrueZeroOrInfinity(written, i))
       return undefined;
   }
   const q = ce._withTransientPrecision(OUTSIDE_DOUBLE_RANGE_DIGITS, () => {
@@ -21773,9 +21408,7 @@ function divideOutsideDoubleRange(
 }
 
 /** Whether `expr` reads a parameter or a local that holds 0, an infinity or a
- * subnormal number: it can be the float of a value outside the double range.
- * `expr` is the value of `exactSourceOf()`: a parameter in it that has a
- * recorded argument holds exactly that argument, such as a written 0. */
+ * subnormal number: it can be the float of a value outside the double range. */
 function readsLocalOutsideDoubleRange(expr: Expression): boolean {
   const ce = expr.engine;
   return expr.symbols.some((name) => {
@@ -21783,11 +21416,7 @@ function readsLocalOutsideDoubleRange(expr: Expression): boolean {
     if (def === undefined || !('value' in def)) return false;
     if (!isActivatedDefinition(def.value)) return false;
     const value = def.value.value;
-    return (
-      value !== undefined &&
-      isOutsideDoubleRange(value) &&
-      exactArgumentSourceOf(def.value, ce.context.lexicalScope) === undefined
-    );
+    return value !== undefined && isOutsideDoubleRange(value);
   });
 }
 
@@ -22668,7 +22297,17 @@ function mulEvaluatedOperands(
       const r = mulFactoredArray(
         exactOperands(ops, evaluated, numericApproximation, again)
       );
-      return numericApproximation ? r.N() : r;
+      if (!numericApproximation) return r;
+      // A product that waits for the value of a factor (`a * [m, 1]` with
+      // `a: any` and `m` a residue class) is still a product. Its numeric
+      // evaluation is this one, so only its factors are evaluated.
+      return isFunction(r, 'Multiply')
+        ? libraryFn(
+            engine!,
+            'Multiply',
+            r.ops.map((x) => x.N())
+          )
+        : r.N();
     }
     return kindEvaluatedOperands('Multiply', again ?? ops, evaluated, {
       numericApproximation,

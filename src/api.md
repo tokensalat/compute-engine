@@ -6445,6 +6445,10 @@ Leave it off an operator that calls its function operand when it is
 evaluated (`Reduce`, `Sort`), and off an operator with no function
 operand.
 
+It is not the same fact as `ViewFacts.callback`. A comprehension applies
+its body when it is read, but its value is a table, which a module can
+export (`epsil/modules.ts`): it states `callback` and not this flag.
+
 Default: `false`
 
 </MemberCard>
@@ -9400,7 +9404,7 @@ type SymbolResolution = {
 ```
 
 What the ambient environment knows about a declared symbol, as reported by
-the ParseLatexOptions.resolveSymbol handler.
+the `ParseLatexOptions.resolveSymbol` handler.
 
 Declaration is signaled by the *presence* of this record (the handler
 returns `undefined` for an undeclared symbol), so a declared symbol whose
@@ -9952,7 +9956,7 @@ The single symbol oracle: everything the parser knows about `id`.
 
 Merges (in priority order) parser-local bindings — sum indices, `Block`/
 `Function` parameters, tracked in the parser's symbol table — over the
-ParseLatexOptions.resolveSymbol handler (which `ce.parse()` wires
+`ParseLatexOptions.resolveSymbol` handler (which `ce.parse()` wires
 to consult explicit engine declarations before external handlers).
 
 Returns `undefined` if `id` is undeclared. A declared symbol always gets
@@ -13804,7 +13808,7 @@ For an operator that RETURNS a collection but has no `collection`
 handlers (an EAGER producer — `Sort`, `Chunk`, `Ordering`, …): how many
 elements would `evaluate()` produce?
 
-The `count` twin of canEnumerate, and the honest replacement for
+The `count` twin of `canEnumerate`, and the honest replacement for
 the broadcast count fallback: `count` reads the operands' agreed length
 only for a `broadcastable` operator, where agreement IS the semantics
 (`docs/BROADCAST-MODEL.md`). A reshaping operator's length is its own
@@ -13837,7 +13841,7 @@ handlers: the element at the 1-based position `index` of the
 collection that `evaluate()` would produce, built from the operands
 with no evaluation. `PointX(L)` at `k` is `PointX(L.at(k))`.
 
-The `at()` twin of elementCount. Contract:
+The `at()` twin of `elementCount`. Contract:
 
 - Called only for a valid, pure expression whose `count` is known, with
   `1 ≤ index ≤ count`.
@@ -18919,6 +18923,10 @@ Return the coefficients of this expression as a polynomial in `variable`,
 in descending order of degree. Returns `undefined` if the expression is
 not a polynomial in the given variable.
 
+The first coefficient is not 0, also when the leading terms cancel: the
+coefficients of `(x+1)^2 - x^2` are `[2, 1]`. The zero polynomial has the
+coefficients `[0]`.
+
 If `variable` is omitted, auto-detects when the expression has exactly
 one unknown. Returns `undefined` if there are zero or multiple unknowns.
 
@@ -19545,13 +19553,10 @@ returned expression. Callers handling 3D implicit rendering use
 the interior/exterior classification.
 
 Notes:
-- CE canonical form normalizes `GreaterEqual(a, b)` to `LessEqual(b, a)`
-  (and similarly `Greater` to `Less`). Callers using `toSignedFunction()`
-  on canonicalized parsed expressions will see `LessEqual`/`Less` rather
-  than `GreaterEqual`/`Greater`. The signed-function semantics are
-  preserved through the normalization. The `GreaterEqual`/`Greater`
-  branches handle non-canonical expressions constructed via
-  `ce.expr(['GreaterEqual', ...])`.
+- Canonicalization reverses a pure `GreaterEqual(a, b)` to
+  `LessEqual(b, a)` and similarly for `Greater`. A comparison with
+  possible effects keeps its direction. Both spellings give the
+  same signed function.
 - For chained relations with more than two operands (e.g.
   `Less(a, b, c)` from `a < b < c`), only the first pair is used.
   The result is the signed function for the first sub-relation only;
@@ -20692,7 +20697,7 @@ each variable and at which each assumption about the variables is
 `3 ln(x−1)`, which differ at `x = 1/2`, are `undefined`. Another domain
 (`x ≠ 0`, `x > −1`, `x > y`) is not used. A `true` needs agreement at
 20 or more points of the domain, and the random points are in
-[0, 1000]: a domain that holds few of them (`real<0..2>`, `0 < x < 1`,
+`[0, 1000]`. A domain that holds few of them (`real<0..2>`, `0 < x < 1`,
 `x > 2000`) gives `undefined`.
 
 This is the API counterpart of the `IdenticallyEqual` operator (`\equiv`

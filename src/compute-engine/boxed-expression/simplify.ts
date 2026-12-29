@@ -1,4 +1,5 @@
 import { hasMappedCollection } from './boxed-operator-definition.js';
+import { foldZeroProducts } from './maybe-zero.js';
 import { withHiddenValues } from './hidden-values.js';
 import { negatedArgument } from './negated-argument.js';
 import {
@@ -11,7 +12,8 @@ import { isPatternRule } from './rule-index.js';
 import {
   binderBoundAt,
   declaredBinders,
-  ownIndexClauseAt,
+  mapOperandParts,
+  outsidePartsAt,
   pointVariableNames,
 } from './binding-sites.js';
 import { solvesForConstant } from './constant-unknown.js';
@@ -605,7 +607,7 @@ export function simplifyValueBlind(
     (n) => !holdsKindValue(ce.box({ sym: n }))
   );
   if (shadow.length === 0)
-    return withSimplifyMemo(() => simplify(expr, options));
+    return withSimplifyMemo(() => simplifyFolded(expr, options));
 
   // The values are hidden for the simplification (`withHiddenValues()`),
   // under a cache key of its own (`ce._withValueShieldKey`): a sign derived
@@ -618,7 +620,7 @@ export function simplifyValueBlind(
   }
   return withHiddenValues(defs, () =>
     ce._withValueShieldKey(() =>
-      withSimplifyMemo(() => simplify(expr, options))
+      withSimplifyMemo(() => simplifyFolded(expr, options))
     )
   );
 }
@@ -758,7 +760,22 @@ export function simplifyFromOutside(
   expr: Expression,
   options?: Partial<InternalSimplifyOptions>
 ): RuleSteps {
-  return withSimplifyMemo(() => simplify(expr, options));
+  return withSimplifyMemo(() => simplifyFolded(expr, options));
+}
+
+/** `simplify()` of `expr` with its products of 0 replaced by 0
+ * (`foldZeroProducts()`), which is a step of the result. */
+function simplifyFolded(
+  expr: Expression,
+  options?: Partial<InternalSimplifyOptions>
+): RuleSteps {
+  const folded = foldZeroProducts(expr);
+  if (folded === expr) return simplify(expr, options);
+  return [
+    { value: expr, because: 'initial' },
+    { value: folded, because: '0 * x -> 0' },
+    ...simplify(folded, options).slice(1),
+  ];
 }
 
 function withSimplifyMemo<T>(fn: () => T): T {
@@ -1290,7 +1307,7 @@ function simplifyBinderBodies(
   if (expr.ops.some((x) => isContinuationOperand(x))) return undefined;
 
   if (!expr.isCanonical && bindsReplacedConstant(expr)) return undefined;
-  if (solvesForConstant(expr)) return undefined;
+  if (solvesForConstant(expr) || pendingFormula(expr)) return undefined;
 
   const ce = expr.engine;
 
@@ -2392,25 +2409,18 @@ function mapShadowedOccurrences(
     const outside = [...added].filter(
       (name) => !isBoundInOperand(sites, name, i)
     );
-    const own = ownIndexClauseAt(expr, i, sites);
-    let r: Expression;
-    if (
-      own !== undefined &&
-      isFunction(op) &&
-      !isShadowedOccurrence(op, inner)
-    ) {
-      const clauseOps = op.ops.map((x, j) =>
-        walk(
-          x,
-          own.outside(j)
-            ? [...outside, ...own.names.filter((name) => added.has(name))]
-            : outside
-        )
-      );
-      r = clauseOps.every((x, j) => x === op.ops[j])
-        ? op
-        : withOperands(op, clauseOps);
-    } else r = walk(op, outside);
+    const parts = isShadowedOccurrence(op, inner)
+      ? undefined
+      : outsidePartsAt(expr, i, sites);
+    const r =
+      parts === undefined
+        ? walk(op, outside)
+        : mapOperandParts(op, parts, undefined, added, (x, s) =>
+            walk(x, [
+              ...outside,
+              ...[...added].filter((name) => s?.has(name) !== true),
+            ])
+          );
     if (r !== op) changed = true;
     return r;
   });

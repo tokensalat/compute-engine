@@ -75,6 +75,7 @@ import {
   mayBeMatrixProduct,
   mayBeMatrixValued,
 } from './matrix-operand.js';
+import { readsPossibleList } from './tensor-view.js';
 import {
   collectionCellsAreTuples,
   isCollectionShaped,
@@ -600,8 +601,8 @@ export function canonicalPower(a: Expression, b: Expression): Expression {
   // A float exponent is not an integer, even when its value is one:
   // `M^{2.0}` is the element-wise power of the entries, as `M^{2.5}` is,
   // and only an exact integer gives the matrix power (user decision; the
-  // evaluation and the compilation of a `Power` read the same rule from
-  // `isSquareMatrixPower()`, `boxed-function.ts`).
+  // evaluation of a `Power` reads the same rule from `integerExponentOf()`,
+  // `boxed-function.ts`).
   if (isExactInteger(b) && isMatrixTyped(a)) {
     const n = b.re;
     if (n === 1) return a;
@@ -744,11 +745,15 @@ export function canonicalPower(a: Expression, b: Expression): Expression {
     // Matrix inverse: A^{-1} -> Inverse(A)
     if (isMatrixTyped(a)) return ce.function('Inverse', [a]);
 
-    // A base that can be a matrix (`g(x)` with `g` a function that was not
-    // declared) stays a `Power`. When its value is a matrix, the power is
-    // the matrix inverse (the `Power` evaluate handler gives it). The
-    // quotient `1/g(x)` would be the element-wise reciprocal of the matrix.
-    if (mayBeMatrixPowerBase(a)) return unchanged();
+    // An undeclared call of unknown type follows the scalar convention
+    // of an undeclared symbol. A declared result can still be a matrix,
+    // whose inverse differs from its element-wise reciprocal.
+    const undeclaredCall =
+      isFunction(a) &&
+      a.type.type === 'unknown' &&
+      !a.operatorDefinition &&
+      !a.valueDefinition;
+    if (!undeclaredCall && mayBeMatrixPowerBase(a)) return unchanged();
 
     // (note: case of `0^-1 = ~∞` is covered prior...)
     if (!(a.isCanonical || a.isStructural))
@@ -2272,7 +2277,7 @@ export function pow(
     const matrixFactors =
       expIsInteger &&
       (x.ops.some(mayBeMatrixValued) || mayBeMatrixProduct(x.ops))
-        ? x.ops.filter((t) => !isProvablyScalar(t))
+        ? x.ops.filter((t) => !isProvablyScalar(t) || readsPossibleList(t))
         : [];
     if (matrixFactors.length >= 2) {
       const isInverse = typeof exp === 'number' ? exp === -1 : exp.isSame(-1);

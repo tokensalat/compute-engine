@@ -646,8 +646,9 @@ What the decision does NOT change:
   such an input before the run. An input
   declared with a `missing` arm (`L: list<real> | missing`) is not left out
   when the caller passes `undefined` for it: it holds the absent value,
-  which `IsMissing` and `Coalesce` discharge. The interpreter rule for a
-  `Loop` over such an input (it runs zero times today) is ROADMAP CE-660.
+  which `IsMissing` and `Coalesce` discharge. In the interpreter, a `Loop`
+  or `ParallelLoop` over an unassigned collection symbol gives
+  `unresolved-loop-domain`. An explicit `Missing` runs zero iterations.
 - **A `partial` operand** on `interval-js` (undefined over part of the cell
   only) gives at most `'maybe'`: where it is undefined the comparison is
   false, so it cannot hold over the whole cell. Before 2026-10-20 the
@@ -660,8 +661,8 @@ History: from 2026-09-02 (compiled) and 2026-09-03 (interpreter) to
 2026-10-20, a NaN operand of any of these relations, `≠` included, made the
 branch take no arm — see the 2026-09-02 entry in §7. From 2026-10-20 to
 2026-10-23 `≠` kept that rule. Implementation: `evaluateCondition`
-(`library/control-structures.ts`, which now flags only the `Missing` of an
-undecided whole-collection comparison), and `hasEmptyOperand` and `holds`
+(`library/control-structures.ts`), which gives the value of the condition as
+anywhere else, with `Missing` read as `False`, and `hasEmptyOperand` and `holds`
 (`interval/comparison.ts`). Pinned in
 `test/compute-engine/condition-nan-undecided.test.ts`.
 
@@ -827,12 +828,11 @@ which is sound but not the `'false'` of the interpreter; a `singular` result
 does not record the cell, so the comparison cannot tell a point cell from a
 wider one.
 
-Implementation: `nonRealKind()`, `undecidedOrderedRelation()`,
-`trueOrderedRelation()` and `unorderedChainPair()`
-(`library/relational-operator.ts`), called by `decideLess`,
-`decideLessEqual`, `decideEqual` and the adjacent-pair deciders of a chain
+Implementation: `nonRealKind()`, `undecidedOrderedRelation()` and
+`unorderedChainPair()` (`library/relational-operator.ts`), called by
+`decideOrdered`, `decideEqual` and the adjacent-pair deciders of a chain
 (`CHAIN_PAIR_IS_FALSE`). The conditions built over a real part:
-`guardRealPart()` (`library/calculus.ts`) and the logarithm roots in
+`guardRealPart()` (`library/integrate.ts`) and the logarithm roots in
 `boxed-expression/solve.ts`. Pinned in
 `test/compute-engine/condition-nan-undecided.test.ts` ("Tycho row 413
 (a)").
@@ -3040,7 +3040,12 @@ document's history):
   where its length matters — the `vector` parameter of `Dot` and `Cross` —
   the argument validation reads it from the value (`strippedMatchesParam`,
   `boxed-expression/validate.ts`), so `Dot([1,2]{[0<t, t<0]}, [1,1])` is
-  accepted and `Dot([1, Missing], [1,1])` is `NaN`. An operand that can be
+  accepted and `Dot([1, Missing], [1,1])` is `NaN`. An operator that reads
+  such a list while `c` is undecided keeps the two outcomes: `Sort([1{c}, 2{c}])`
+  is `Which(c, [1, 2], True, [NaN, NaN])`, so its value follows `c` as a new
+  evaluation does (CE-5147). When both outcomes are lists of one length, the
+  value is a list of conditional cells: `Reverse([1{c}, 2{c}])` is
+  `[2{c}, 1{c}]`. An operand that can be
   absent as a whole AND cell by cell counts as both in `absorbOperandAbsence`
   (`broadcast-lift-type.ts`).
 - **RULED 2026-09-25: a collection operator propagates absence.** An
@@ -3393,6 +3398,15 @@ document's history):
   their numeric result, as every collection operator answers the marker of
   its codomain for an absent operand (the ruling of 2026-09-25 below). A
   number or a boolean is still refused with the identical diagnostic.
+
+## Failure during collection evaluation
+
+A bounded effectful value that exceeds the automatic storage budget gives
+`collection-size-limit`. If a walk starts but cannot deliver all the
+elements, propagate its failure or give `incomplete-collection`. Effects
+that already ran remain observable. No consumer retries the original
+view. An unresolved source stays unresolved before such a walk starts.
+See [Evaluation of collection values](COLLECTIONS-MODEL.md#evaluation-of-collection-values).
 
 ## Related documents
 

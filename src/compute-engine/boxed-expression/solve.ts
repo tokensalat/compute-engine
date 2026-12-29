@@ -3,6 +3,7 @@ import {
   matchAnyRulesWithSteps,
   sourceOfBoxedRule,
 } from './rules.js';
+import { foldZeroProducts } from './maybe-zero.js';
 import { expand } from './expand.js';
 import { eqWithinTolerance, exactConstantValue } from './compare.js';
 import type {
@@ -5537,6 +5538,7 @@ export function findUnivariateRoots(
   // that is active (a host callback that solves another equation, or a
   // solve of another engine) does not apply to it.
   const outer = solvingInexactEquation;
+  if (depth === 0) expr = foldZeroProducts(expr, [x]);
   solvingInexactEquation = !isExactTree(expr);
   try {
     return univariateRoots(expr, x, depth, trace, stats);
@@ -7682,8 +7684,8 @@ function constantExponentValue(n: Expression): Expression | undefined {
  * The roots that satisfy `expr` (or `expr = 0`), deduplicated. When `stats`
  * is given, `stats.undecided` is set to `true` when a root is dropped without
  * a decided check: its residual still has the unknown, it has a free
- * parameter and cannot be proved zero, or it draws a random number
- * (`isDecisiveCheck()`).
+ * parameter or a call of an undeclared function and cannot be proved zero, or
+ * it draws a random number (`isDecisiveCheck()`).
  *
  * With `formulaRoots`, the roots are those that the closed-form formulas of a
  * polynomial gave for `expr` itself (`solvePolynomialByCoefficients()`), not
@@ -7771,15 +7773,21 @@ function validateRoots(
     // parametric root substituted back leaves free variables, so the residual
     // vanishing is an identity question that needs the free-variable
     // machinery. Cheap `isEqual()` degrades to `undefined` there.
-    if (eqWithinTolerance(value, 0, true)) return true;
+    const isZero = eqWithinTolerance(value, 0, true);
+    if (isZero === true) return true;
 
-    // For a fully numeric value (no unknowns left), that test is
-    // definitive: do NOT fall back to symbolic simplification, which may
-    // wrongly accept an extraneous root (e.g. simplification rules like
-    // `ln(a) + ln(b) → ln(ab)` assume principal domains and can collapse a
-    // non-zero constant to 0).
-    if (value.unknowns.length === 0 && !hasArbitraryConstant(value))
-      return false;
+    // For a value with no unknowns left, do NOT fall back to symbolic
+    // simplification, which may wrongly accept an extraneous root (e.g.
+    // simplification rules like `ln(a) + ln(b) → ln(ab)` assume principal
+    // domains and can collapse a non-zero constant to 0). The test gives no
+    // answer when the value is not a number: `unknowns` does not hold the name
+    // of a function, and `-g(2) + g(2)` is not 0 for an undeclared `g`, whose
+    // value can be a list. A restricted root is then kept, as below.
+    if (value.unknowns.length === 0 && !hasArbitraryConstant(value)) {
+      if (isZero === false) return false;
+      if (!isRestricted && stats) stats.undecided = true;
+      return isRestricted;
+    }
 
     // A root with a symbolic (parametric) coefficient — e.g. the quadratic
     // formula for `x^2 - a x + 1 = 0` — substituted back into the equation

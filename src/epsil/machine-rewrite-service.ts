@@ -15,15 +15,17 @@ import {
   isString,
 } from '../compute-engine.js';
 import type { MachineSymbolic } from './machine-symbolic.js';
+import { openPolynomial } from '../compute-engine/boxed-expression/polynomial-value.js';
 
 // Core calls share one store with the bounded numerical operations.
 // Return exact non-integers through that store until a numerical exit.
 export function expressionService(
   ce: ComputeEngine,
   input: (x: unknown) => Expression,
-  handle: (v: Expression, b: number) => MachineSymbolic
+  handle: (v: Expression) => MachineSymbolic,
+  replacement: (v: Expression) => MachineSymbolic
 ) {
-  function out(v: Expression): unknown {
+  function out(v: Expression, wrap = handle): unknown {
     if (isSymbol(v, 'True')) return true;
     if (isSymbol(v, 'False')) return false;
     if (isSymbol(v, 'Missing')) return undefined;
@@ -31,10 +33,10 @@ export function expressionService(
     if (isString(v)) return v.string;
     if (isNumber(v) && v.im === 0 && (Number.isSafeInteger(v.re) || !v.isExact))
       return v.re;
-    if (isFunction(v, 'List')) return v.ops.map(out);
+    if (isFunction(v, 'List')) return v.ops.map((x) => out(x, wrap));
     if (isFunction(v, 'Map') || isFunction(v, 'Comprehension'))
-      return Array.from(v.each(), out);
-    return handle(v, 1);
+      return Array.from(v.each(), (x) => out(x, wrap));
+    return wrap(v);
   }
   function run(h: string, ...args: unknown[]) {
     const xs = args.map(input);
@@ -51,7 +53,7 @@ export function expressionService(
       if (reduced) return out(reduced);
     }
     const v = ce.function(h, xs).evaluate();
-    return out(v);
+    return out(v, h === 'ReplaceAll' ? replacement : handle);
   }
   function scope<T>(f: () => T) {
     ce.pushScope();
@@ -74,12 +76,18 @@ export function expressionService(
       ...args: unknown[]
     ) => {
       const target = input(x);
+      // The operand is already a value. Only a mathematical occurrence
+      // requests a lexical read. Preserve ordinary names and quotations.
+      if (h === 'Evaluate') {
+        const opened = openPolynomial(target, (name) => {
+          if (!Object.hasOwn(env, name)) return undefined;
+          const value = env[name]();
+          return typeof value === 'function' ? undefined : input(value);
+        });
+        return opened === target ? x : out(opened.evaluate());
+      }
       const keys = target.symbols.filter((k) => Object.hasOwn(env, k));
       if (!keys.length) return run(h, x, ...args);
-      if (h === 'ReplaceAll' && isSymbol(target)) {
-        const v = run(h, x, ...args);
-        return isSymbol(input(v), target.symbol) ? env[target.symbol]() : v;
-      }
       return scope(() => {
         for (const k of keys) {
           const value = env[k]();
@@ -88,17 +96,17 @@ export function expressionService(
             ce.assign(k, input(value));
           }
         }
-        return run(h, handle(ce.box(target.json, { form: 'raw' }), 1), ...args);
+        return run(h, handle(ce.box(target.json, { form: 'raw' })), ...args);
       });
     },
-    canonical: (x: unknown) => handle(input(x).canonical, 1),
+    canonical: (x: unknown) => handle(input(x).canonical),
     raw: (h: string, ...xs: unknown[]) =>
-      handle(ce.function(h, xs.map(input), { form: 'raw' }), 1),
+      handle(ce.function(h, xs.map(input), { form: 'raw' })),
     compare: (h: string, x: unknown, y: unknown) =>
       h === 'Same'
         ? input(x).canonical.isSame(input(y).canonical)
         : (input(x).isEqual(input(y)) ??
-          handle(ce.function('Equal', [input(x), input(y)]), 1)),
+          handle(ce.function('Equal', [input(x), input(y)]))),
     type: (x: unknown, t: string) => input(x).type.matches(t),
   };
 }

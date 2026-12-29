@@ -8,6 +8,7 @@ import type {
   BoxedOperatorDefinition,
   BoxedValueDefinition,
   Expression,
+  FunctionInterface,
   OperandRole,
   Scope,
 } from '../global-types.js';
@@ -834,6 +835,10 @@ export interface DeclaredBinders {
    * stay in scope to the last operand. Read it with `binderBoundAt()` or
    * `binderShadowAt()`. */
   readonly scopeEnd?: number;
+  /** The operands that are a bound of a flat clause (`flatBounds()`), each with
+   * the index of the clause, which is not in scope there. Read it with
+   * `binderBoundAt()` or `binderShadowAt()`. */
+  readonly flatBounds?: ReadonlyMap<number, string>;
 }
 
 /**
@@ -909,6 +914,19 @@ export function declaredBinders(
     };
   }
 
+  // The variables of a set-builder are in scope in both operands, except in the
+  // domains (`outsidePartsAt()`).
+  const names = setBuilderVariables(expr)?.names;
+  if (names?.length) {
+    const at = new Map(names.map((name) => [name, 0]));
+    return {
+      visibleFrom: at,
+      boundAt: at,
+      firstClause: Number.POSITIVE_INFINITY,
+      clauseLocal: new Set(names),
+    };
+  }
+
   const sites = bindingSiteSelectorOf(expr);
   if (sites === undefined) return undefined;
 
@@ -937,6 +955,7 @@ export function declaredBinders(
         firstClause,
         clauseLocal,
         scopeEnd: expr.operator === 'Series' ? 2 : undefined,
+        flatBounds: flatBounds(expr, firstClause, boundAt),
       };
 }
 
@@ -1161,14 +1180,15 @@ export function binderBoundAt(
   if (from === undefined) return false;
   if (binders!.scopeEnd !== undefined && operandIndex >= binders!.scopeEnd)
     return false;
+  if (binders!.flatBounds?.get(operandIndex) === name) return false;
   return operandIndex < binders!.firstClause || from <= operandIndex;
 }
 
 /**
  * The names that the set-builder `expr` binds (`names`), and the paths of
  * the domains of their memberships (`domains`), or `undefined` when `expr`
- * is not a set-builder. A set-builder is a `Set` of two operands, a body and
- * a specification. The names are bound in both operands, except in the
+ * is not a set-builder. A set-builder is a `Set` of the library, of two
+ * operands, a body and a specification. The names are bound in both operands, except in the
  * domains: the evaluator reads the domain `S` of `Element(v, S)` in the
  * enclosing scope, before it gives `v` the values of `S`, so in
  * `{x² | x ∈ 1..x}` the `x` of the upper bound `x` is free. A path is
@@ -1198,9 +1218,31 @@ export function setBuilderVariables(
   expr: Expression
 ): { names: string[]; domains: number[][] } | undefined {
   if (!isFunction(expr, 'Set') || expr.nops !== 2) return undefined;
-  const [body, spec] = expr.ops;
-  const name = (x: Expression | undefined): string | undefined =>
-    isSymbol(x) && x.symbol !== 'Nothing' ? x.symbol : undefined;
+  return isLibraryOperator(expr)
+    ? setBuilderParts(expr.op1, expr.op2)
+    : undefined;
+}
+
+/** Whether `x` is written parentheses around an expression. The canonical form
+ * keeps other delimiters, such as those of `[x]`. */
+export function isWrittenParentheses(
+  x: Expression | undefined
+): x is Expression & FunctionInterface {
+  if (!isFunction(x, 'Delimiter') || x.nops === 0) return false;
+  const delimiters = x.ops[1];
+  return !isString(delimiters) || /^(\(.*\))?$/.test(delimiters.string);
+}
+
+/** `setBuilderVariables()` for the operands `body` and `spec` of a `Set` of the
+ * library. */
+export function setBuilderParts(
+  body: Expression,
+  spec: Expression
+): { names: string[]; domains: number[][] } | undefined {
+  const name = (x: Expression | undefined): string | undefined => {
+    if (isWrittenParentheses(x)) return name(x.op1);
+    return isSymbol(x) && x.symbol !== 'Nothing' ? x.symbol : undefined;
+  };
   if (isFunction(spec, 'Element')) {
     const v = name(spec.op1);
     return v !== undefined && body.has(v)
@@ -1226,30 +1268,10 @@ export function setBuilderVariables(
       domains.push([...path, 1]);
     } else if (isFunction(c, 'And'))
       c.ops.forEach((op, k) => memberships(op, [...path, k]));
+    else if (isWrittenParentheses(c)) memberships(c.op1, [...path, 0]);
   };
   memberships(spec.op1, [1, 0]);
   return { names, domains };
-}
-
-/**
- * `bound` with the variables of `expr` added when `expr` is a set-builder of
- * the library `Set` (`setBuilderVariables()`), else `bound`.
- *
- * A walk that replaces the variables of the operands of a lazy collection by
- * their values reads it: a `Set` has no scope, so the variable `k` of
- * `Set(k, Condition(k > 0))` has the binding of an enclosing `k`, and is not
- * a variable to replace. Such a walk enters only the operands that are lazy
- * collections, so it does not reach the domains of the memberships, which
- * read the enclosing `k`.
- */
-export function withSetBuilderNames(
-  expr: Expression,
-  bound: ReadonlySet<string> | undefined
-): ReadonlySet<string> | undefined {
-  if (!isLibraryOperator(expr, 'Set')) return bound;
-  const names = setBuilderVariables(expr)?.names;
-  if (names === undefined || names.length === 0) return bound;
-  return new Set([...(bound ?? []), ...names]);
 }
 
 /**
@@ -1318,7 +1340,7 @@ export function implicitFormulaVariables(
  * `ND` and `NIntegrate` (`implicitLimitVariable()`), and the first
  * candidates of the integrand of an `Integrate` whose limits name no
  * variable, one for each limit, as the canonical form chooses them
- * (`implicitLiteralParameters()`, `library/calculus.ts`). The variable of an
+ * (`implicitLiteralParameters()`, `library/integrate.ts`). The variable of an
  * indefinite limit is in the list, although the node does not bind it
  * (`implicitIntegralVariables()`). An `Integrate` with fewer candidates than
  * limits, and a user definition of `Integrate`, give `undefined`.
@@ -1353,7 +1375,7 @@ function implicitFormulaChoice(expr: Expression):
       implicit.names.length < implicit.limits.length
     )
       return undefined;
-    // `fromFormula` holds only when every limit is read (`limitParts()`):
+    // `fromFormula` holds only when every limit is read (`integralLimitParts()`):
     // the filter only narrows the type.
     const limits = implicit.limits.filter((l) => l !== undefined);
     return { names: implicit.names.slice(0, limits.length), limits };
@@ -1543,17 +1565,17 @@ function isConstantSymbol(x: Expression & { symbol: string }): boolean {
  * bind without naming them (`Limits(Nothing, a, b)`, from `\int_a^b f` with
  * no `dx`). `undefined` when there is none.
  *
- * The rule is that of `implicitIntegrationVariable()`
- * (`integration-variables.ts`, which this leaf module cannot import): the
- * limits that name no variable take, in order, the parameters of the
- * function literal of the integrand that no named limit uses. A bare-symbol
- * integrand is the variable of the first such limit, unless it is not a
- * candidate (`isImplicitVariableCandidate()`): a function name, a constant
- * such as `Pi`, a library symbol, or a symbol that cannot hold a number.
- * These variables are bound in the
- * integrand only: in `Integrate(Function(x·y, x), Limits(Nothing, 0, 1))`,
- * `x` is bound and `y` is free, as in the form with `Limits(x, 0, 1)`. The
- * variable of an indefinite limit (`Limits(Nothing, Nothing, Nothing)`) is
+ * The canonical form writes these variables in the limits
+ * (`nameIntegralLimits()`), except the one of an integrand that is a single
+ * name. This reads the rule for the forms that are not canonical: the limits
+ * that name no variable take, in order, the parameters of the function literal
+ * of the integrand that no named limit uses. A bare-symbol integrand is the
+ * variable of the first such limit, unless it is not a candidate
+ * (`isImplicitVariableCandidate()`): a function name, a constant such as `Pi`,
+ * a library symbol, or a symbol that cannot hold a number. These variables are
+ * bound in the integrand only: in `Integrate(Function(x·y, x), Limits(Nothing,
+ * 0, 1))`, `x` is bound and `y` is free, as in the form with `Limits(x, 0, 1)`.
+ * The variable of an indefinite limit (`Limits(Nothing, Nothing, Nothing)`) is
  * not bound (`indefiniteIntegralVariables`).
  *
  * A non-canonical `Integrate` whose integrand is neither a function literal
@@ -1589,6 +1611,116 @@ function isAbsent(x: Expression | undefined): boolean {
   return x === undefined || isSymbol(x, 'Nothing');
 }
 
+/** The index and the bounds of a limit of an integral. */
+type IntegralLimitParts = {
+  index?: Expression;
+  lower?: Expression;
+  upper?: Expression;
+};
+
+/**
+ * The index and the bounds of the limit `l` of an integral, as
+ * `canonicalLimits()` (`library/utils.ts`) reads them. A canonical limit is
+ * `Limits(index, lower, upper)`. A non-canonical `Integrate` holds its limits
+ * as written: `Limits(0, 1)` (no index), `Limits(x)` (no bound), the
+ * `Tuple(index, lower, upper)` of the LaTeX parser (`\int_0^1 xy` parsed with
+ * `form: 'raw'`), a parenthesized tuple, or `Range(0, 1)`. `undefined` for
+ * another spelling of a limit (a flat `x, 0, 1`), which is not read here.
+ */
+function integralLimitParts(l: Expression): IntegralLimitParts | undefined {
+  if (isFunction(l, 'Range')) return { lower: l.op1, upper: l.op2 };
+  const ops =
+    parenthesizedTupleOperands(l) ??
+    (isFunction(l) &&
+    ['Limits', 'Tuple', 'Triple', 'Pair', 'Single', 'Hold'].includes(l.operator)
+      ? l.ops
+      : undefined);
+  if (ops === undefined || ops.length === 0 || ops.length > 3) return undefined;
+  const indexOf = (x: Expression): Expression =>
+    isFunction(x, 'Hold') && x.op1 !== undefined ? x.op1 : x;
+  const [a, b, c] = ops;
+  if (ops.length === 1) return { index: indexOf(a) };
+  if (ops.length === 3) return { index: indexOf(a), lower: b, upper: c };
+  if (isSymbol(a) || isFunction(a, 'Hold'))
+    return { index: indexOf(a), upper: b };
+  return { lower: a, upper: b };
+}
+
+/**
+ * The operands `ops` of an `Integrate` call, before they are made canonical,
+ * where each limit that names no variable names the parameter of the function
+ * literal `ops[0]` that it takes (`implicitIntegralNames()`):
+ * `Integrate(Function(x·y, x, y), Limits(Nothing, 0, 1), Limits(y, 0, x))`
+ * gives `Limits(x, 0, 1)`. The scope of the integral then binds each variable
+ * as it binds a written one, also in the bounds.
+ *
+ * The operands are returned as they are when the integrand is not a function
+ * literal (its variables are chosen from its canonical body, in the `canonical`
+ * handler of `Integrate`), when a parameter is not a name, and when an operand
+ * is not a limit. A limit with no parameter left stays as written.
+ */
+export function nameIntegralLimits(
+  ops: ReadonlyArray<Expression>
+): ReadonlyArray<Expression> {
+  let f: Expression | undefined = ops[0];
+  while (isFunction(f, 'Delimiter')) f = f.op1;
+  if (!isFunction(f, 'Function')) return ops;
+  if (f.ops.slice(1).some((p) => functionLiteralParameterName(p) === ''))
+    return ops;
+  // The flat spelling `x, 0, 1` is one limit of several operands.
+  const limits: IntegralLimitParts[] = [];
+  const written: ReadonlyArray<Expression>[] = [];
+  for (let i = 1; i < ops.length; i += written.at(-1)!.length) {
+    const op = ops[i];
+    if (isSymbol(op)) {
+      const span = flatLimitsSpan(ops, i);
+      const [lower, upper] =
+        span === 3 ? [ops[i + 1], ops[i + 2]] : [undefined, ops[i + 1]];
+      limits.push(span === 1 ? { index: op } : { index: op, lower, upper });
+      written.push(ops.slice(i, i + span));
+      continue;
+    }
+    const parts = integralLimitParts(op);
+    if (parts === undefined) return ops;
+    limits.push(parts);
+    written.push([op]);
+  }
+  if (!limits.some((l) => isAbsent(l.index))) return ops;
+  const ce = f.engine;
+  const symbol = (name: string) => ce.symbol(name, { canonical: false });
+  const names = parametersNoLimitNames(f, limits);
+  return [
+    ops[0],
+    ...limits.flatMap((l, i) => {
+      const name = isAbsent(l.index) ? names.shift() : undefined;
+      if (name === undefined) return written[i];
+      return ce._fn(
+        'Limits',
+        [
+          symbol(name),
+          l.lower ?? symbol('Nothing'),
+          l.upper ?? symbol('Nothing'),
+        ],
+        { canonical: written[i].every((op) => op.isCanonical) }
+      );
+    }),
+  ];
+}
+
+/** The names of the parameters of the function literal `f` that none of the
+ * limits `limits` names, in order: the limits that name no variable take them. */
+function parametersNoLimitNames(
+  f: Expression & { ops: ReadonlyArray<Expression> },
+  limits: ReadonlyArray<IntegralLimitParts | undefined>
+): string[] {
+  const named = new Set<string>();
+  for (const l of limits) if (isSymbol(l?.index)) named.add(l.index.symbol);
+  return f.ops
+    .slice(1)
+    .map((p) => functionLiteralParameterName(p))
+    .filter((name) => name !== '' && !named.has(name));
+}
+
 /**
  * The names that the limits of the `Integrate` node `expr` that name no
  * variable take, in order, with the parts of each limit, as
@@ -1614,51 +1746,14 @@ function implicitIntegralNames(
   const f = expr.ops[0];
   if (f === undefined || expr.nops < 2) return undefined;
   const absent = isAbsent;
-  // The index and the bounds of a limit, as `canonicalLimits()`
-  // (`library/utils.ts`) reads them. A canonical limit is
-  // `Limits(index, lower, upper)`. A non-canonical `Integrate` holds its
-  // limits as written: `Limits(0, 1)` (no index), `Limits(x)` (no bound),
-  // the `Tuple(index, lower, upper)` of the LaTeX parser (`\int_0^1 xy`
-  // parsed with `form: 'raw'`), a parenthesized tuple, or `Range(0, 1)`.
-  // `undefined` for another spelling of a limit (a flat `x, 0, 1`), which is
-  // not read here.
-  const limitParts = (
-    l: Expression
-  ):
-    | { index?: Expression; lower?: Expression; upper?: Expression }
-    | undefined => {
-    if (isFunction(l, 'Range')) return { lower: l.op1, upper: l.op2 };
-    const ops =
-      parenthesizedTupleOperands(l) ??
-      (isFunction(l) &&
-      ['Limits', 'Tuple', 'Triple', 'Pair', 'Single', 'Hold'].includes(
-        l.operator
-      )
-        ? l.ops
-        : undefined);
-    if (ops === undefined || ops.length === 0 || ops.length > 3)
-      return undefined;
-    const indexOf = (x: Expression): Expression =>
-      isFunction(x, 'Hold') && x.op1 !== undefined ? x.op1 : x;
-    const [a, b, c] = ops;
-    if (ops.length === 1) return { index: indexOf(a) };
-    if (ops.length === 3) return { index: indexOf(a), lower: b, upper: c };
-    if (isSymbol(a) || isFunction(a, 'Hold'))
-      return { index: indexOf(a), upper: b };
-    return { lower: a, upper: b };
-  };
-  const limits = expr.ops.slice(1).map(limitParts);
+  const limits = expr.ops.slice(1).map(integralLimitParts);
   const named = new Set<string>();
   for (const l of limits) {
     const index = l?.index;
     if (isSymbol(index) && !absent(index)) named.add(index.symbol);
   }
   let names: string[];
-  if (isFunction(f, 'Function'))
-    names = f.ops
-      .slice(1)
-      .map((p) => functionLiteralParameterName(p))
-      .filter((name) => name !== '' && !named.has(name));
+  if (isFunction(f, 'Function')) names = parametersNoLimitNames(f, limits);
   else if (isSymbol(f) && !named.has(f.symbol)) {
     // A single name supplies the formula. The variable is chosen only
     // after that read, so subs() can replace the name up to that point.
@@ -1679,7 +1774,7 @@ function implicitIntegralNames(
     // (`Integrate(x·y, Limits(Nothing, 0, 1))`), not as a function literal.
     // When no limit names a variable, the canonical form makes the literal
     // from the candidates of the integrand in sorted order, one for each
-    // limit (`implicitLiteralParameters()` in `library/calculus.ts`). The
+    // limit (`implicitLiteralParameters()` in `library/integrate.ts`). The
     // same candidates are bound here, so that `subs()` and the free
     // variables of the non-canonical form agree with those of the canonical
     // form: `subs({x: 3})` keeps the `x` of `x·y`. A body with a free
@@ -1752,8 +1847,8 @@ export function indefiniteIntegralVariables(
  * Such a limit has the variable that the evaluation integrates in: the
  * limits that name no variable take, in order, the parameters of the
  * function literal of the integrand that no named limit uses
- * (`implicitIntegralNames()`, the rule of `implicitIntegrationVariable()`
- * in `integration-variables.ts`). In
+ * (`implicitIntegralNames()`). The canonical form names it
+ * (`nameIntegralLimits()`), so this reads the other forms. In
  * `Integrate(Function(y·z, y), Limits(Nothing, Nothing, Nothing))`, the
  * variable is `y`, so `subs({y: b})` gives the antiderivative at `b`, as
  * for `Integrate(y·z, y)`.
@@ -2036,11 +2131,11 @@ const ELEMENT_COLLECTION = (j: number): boolean => j === 1;
  * the scope of the index too: in `Sum(k, Tuple(k, 1, k))`, the upper bound
  * `k` is the enclosing `k`, as in `Sum(k, Limits(k, 1, k))`. The flat
  * spelling, whose bounds are operands of the binder, is handled by
- * `flatBoundIndexAt()`.
+ * `DeclaredBinders.flatBounds`.
  *
  * The canonical form binds such an operand to the enclosing symbol
  * (`withOwnBoundsUnbound()`, `box.ts`), and every walk that tracks the names
- * a binder shadows must read the same scope (`clauseOperandShadow()`).
+ * a binder shadows must read the same scope (`outsidePartsAt()`).
  */
 export function ownIndexClause(
   binder: string,
@@ -2136,117 +2231,142 @@ export function ownIndexClauseAt(
 }
 
 /**
- * When operand `operandIndex` of the binder `expr`, a node of an operator of
- * `OWN_INDEX_OUTSIDE_BINDERS`, is a bound of a clause in the flat spelling
- * (`Sum(k, k, 1, n)`, whose clause is the index `k` followed by its bounds
- * `1` and `n`), the name of the index of that clause. Otherwise `undefined`.
- * `binders` is the clause ordering of `expr`.
+ * The operands of the binder `expr` that are a bound of a clause in the flat
+ * spelling (`Sum(k, k, 1, n)`, whose clause is the index `k` followed by its
+ * bounds `1` and `n`), each with the index of that clause. `undefined` when
+ * there is none. `firstClause` and `boundAt` are the clause ordering of `expr`.
  *
  * The canonical form reads the flat clause as `Limits(k, 1, n)`, whose
- * bounds are outside the scope of the index (`ownIndexClause()`). A bound of
- * the flat clause is an operand of the binder, so the walks that track the
- * names a binder shadows remove the name from the names bound in that
- * operand: in `Sum(k, k, 1, k)`, the upper bound `k` is the enclosing `k`.
- * The span of the clause is that of `flatLimitsSpan()`, which the canonical
- * form reads too.
- *
+ * bounds are outside the scope of the index (`ownIndexClause()`): in
+ * `Sum(k, k, 1, k)`, the upper bound `k` is the enclosing `k`.
  * Only the operators whose canonical form reads a flat clause are in
  * `FLAT_CLAUSE_BINDERS`. `NDSolveFunction` is not: it reads operand 2 alone
  * as its limits and operand 3 as its initial value, so in
  * `NDSolveFunction(x, y, x, x + 1)` the `x` of the initial value is not a
  * bound of a flat clause.
  */
+function flatBounds(
+  expr: Expression & { ops: ReadonlyArray<Expression> },
+  firstClause: number,
+  boundAt: ReadonlyMap<string, number>
+): ReadonlyMap<number, string> | undefined {
+  if (!FLAT_CLAUSE_BINDERS.has(expr.operator)) return undefined;
+  const ops = expr.ops;
+  let result: Map<number, string> | undefined;
+  for (let i = firstClause; i < ops.length; i++) {
+    const op = ops[i];
+    if (!isSymbol(op) || boundAt.get(op.symbol) !== i) continue;
+    const end = i + flatLimitsSpan(ops, i);
+    while (i + 1 < end) (result ??= new Map()).set(++i, op.symbol);
+  }
+  return result;
+}
+
 const FLAT_CLAUSE_BINDERS: ReadonlySet<string> = new Set([
   'Sum',
   'Product',
   'Integrate',
 ]);
 
-export function flatBoundIndexAt(
-  expr: Expression,
-  operandIndex: number,
-  binders: DeclaredBinders | undefined
-): string | undefined {
-  if (binders === undefined || !isFunction(expr)) return undefined;
-  if (!FLAT_CLAUSE_BINDERS.has(expr.operator)) return undefined;
-  const ops = expr.ops;
-  for (let i = binders.firstClause; i < operandIndex && i < ops.length; i++) {
-    const op = ops[i];
-    if (!isSymbol(op) || binders.boundAt.get(op.symbol) !== i) continue;
-    const span = flatLimitsSpan(ops, i);
-    if (operandIndex < i + span) return op.symbol;
-    i += span - 1;
-  }
-  return undefined;
-}
+/** The parts of an operand of a binder that are outside the scope of some of its
+ * variables. */
+export type OutsideParts = {
+  /** The variables that the parts do not see. */
+  readonly names: readonly string[];
+  /** The path of each part, relative to the operand. */
+  readonly paths: readonly (readonly number[])[];
+};
 
 /**
- * The names shadowed in operand `j` of the clause `own`, when `inner` is the
- * set shadowed in the whole clause and `outer` the set shadowed outside the
- * binder: `inner` without the names of the clause for an operand outside
- * their scope, except a name that the walk already had as shadowed by an
- * enclosing binder when it entered the binder.
+ * The parts of operand `i` of `expr` that read the scope around `expr`: the
+ * bounds of a clause (`ownIndexClauseAt()`, with the clause ordering `binders`)
+ * and the domains of a set-builder (`setBuilderVariables()`). `undefined` when
+ * there is none.
  */
-export function clauseOperandShadow(
+export function outsidePartsAt(
+  expr: Expression,
+  i: number,
+  binders: DeclaredBinders | undefined
+): OutsideParts | undefined {
+  if (!isFunction(expr)) return undefined;
+  const own = ownIndexClauseAt(expr, i, binders);
+  const clause = expr.ops[i];
+  if (own !== undefined && isFunction(clause))
+    return {
+      names: own.names,
+      paths: clause.ops.flatMap((_, j) => (own.outside(j) ? [[j]] : [])),
+    };
+  const builder = setBuilderVariables(expr);
+  const paths = builder?.domains
+    .filter((path) => path[0] === i)
+    .map((path) => path.slice(1));
+  return paths?.length ? { names: builder!.names, paths } : undefined;
+}
+
+/** The names shadowed in an outside part, when `inner` is shadowed in the rest of
+ * the operand and `outer` around the binder: `inner` without `names`, except a
+ * name that an enclosing binder shadows. */
+export function outsideShadow(
   outer: ReadonlySet<string> | undefined,
   inner: ReadonlySet<string> | undefined,
-  own: OwnIndexClause,
-  j: number
+  names: readonly string[]
 ): ReadonlySet<string> | undefined {
-  if (!own.outside(j) || inner === undefined) return inner;
-  let result: Set<string> | undefined;
-  for (const name of own.names) {
-    if (!inner.has(name) || outer?.has(name)) continue;
-    result ??= new Set(inner);
-    result.delete(name);
-  }
-  return result ?? inner;
+  if (!names.some((name) => inner?.has(name) && !outer?.has(name)))
+    return inner;
+  return new Set(
+    [...inner!].filter((name) => outer?.has(name) || !names.includes(name))
+  );
 }
 
+/** The parts of an operand below the operand `j` of a node on their paths. */
+export const partsBelow = (paths: OutsideParts['paths'], j: number) =>
+  paths.filter((path) => path[0] === j).map((path) => path.slice(1));
+
 /**
- * `clause` with each operand `j` replaced by `f(operand, shadowed)`, where
- * `shadowed` is the set of `clauseOperandShadow()`. The clause itself when
- * no operand changed, else a clause of the same form, or a raw clause when
- * `raw` is `true` (a `subs()` that asks for a raw result).
+ * `op`, an operand of a binder, with each part replaced by `f(part, shadowed)`,
+ * where `shadowed` are the names shadowed in the part (`outsideShadow()`). `op`
+ * itself when nothing changed, else a node of the same form, or a raw one when
+ * `raw` is `true`. A canonical node is not canonicalized again, because that
+ * would be outside the scope of the binder.
  */
-export function mapOwnIndexClause(
-  clause: Expression,
-  own: OwnIndexClause,
+export function mapOperandParts(
+  op: Expression,
+  parts: OutsideParts,
   outer: ReadonlySet<string> | undefined,
   inner: ReadonlySet<string> | undefined,
   f: (op: Expression, shadowed: ReadonlySet<string> | undefined) => Expression,
   raw = false
 ): Expression {
-  if (!isFunction(clause)) return clause;
-  const ops = clause.ops;
-  const next = ops.map((op, j) =>
-    f(op, clauseOperandShadow(outer, inner, own, j))
-  );
-  if (next.every((op, j) => op === ops[j])) return clause;
-  const ce = clause.engine;
-  if (raw) return ce.function(clause.operator, next, { form: 'raw' });
-  return clause.isCanonical
-    ? ce._fn(clause.operator, next)
-    : ce.function(clause.operator, next, {
-        form: clause.isStructural ? 'structural' : 'raw',
-      });
+  const outside = outsideShadow(outer, inner, parts.names);
+  const map = (x: Expression, paths: OutsideParts['paths']): Expression => {
+    if (paths.some((path) => path.length === 0)) return f(x, outside);
+    if (paths.length === 0 || !isFunction(x)) return f(x, inner);
+    const next = x.ops.map((o, j) => map(o, partsBelow(paths, j)));
+    if (next.every((o, j) => o === x.ops[j])) return x;
+    if (!raw && x.isCanonical) return x.engine._fn(x.operator, next);
+    return x.engine.function(x.operator, next, {
+      form: !raw && x.isStructural ? 'structural' : 'raw',
+    });
+  };
+  return map(op, parts.paths);
 }
 
-/**
- * Whether `f(operand, shadowed)` holds for some operand of `clause`, where
- * `shadowed` is the set of `clauseOperandShadow()`.
- */
-export function someOwnIndexClause(
-  clause: Expression,
-  own: OwnIndexClause,
+/** Whether `f(part, shadowed)` holds for some part of `op`, as
+ * `mapOperandParts()` visits them. */
+export function someOperandPart(
+  op: Expression,
+  parts: OutsideParts,
   outer: ReadonlySet<string> | undefined,
   inner: ReadonlySet<string> | undefined,
   f: (op: Expression, shadowed: ReadonlySet<string> | undefined) => boolean
 ): boolean {
-  if (!isFunction(clause)) return false;
-  return clause.ops.some((op, j) =>
-    f(op, clauseOperandShadow(outer, inner, own, j))
-  );
+  const outside = outsideShadow(outer, inner, parts.names);
+  const some = (x: Expression, paths: OutsideParts['paths']): boolean => {
+    if (paths.some((path) => path.length === 0)) return f(x, outside);
+    if (paths.length === 0 || !isFunction(x)) return f(x, inner);
+    return x.ops.some((o, j) => some(o, partsBelow(paths, j)));
+  };
+  return some(op, parts.paths);
 }
 
 /**
@@ -2274,6 +2394,7 @@ export function binderShadowAt(
   let visible: Set<string> | undefined;
   for (const [name, from] of binders.visibleFrom) {
     if (from > limit || outer?.has(name)) continue;
+    if (binders.flatBounds?.get(operandIndex) === name) continue;
     visible ??= new Set(outer);
     visible.add(name);
   }

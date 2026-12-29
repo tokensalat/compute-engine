@@ -67,7 +67,6 @@ import {
   isFunction,
   isString,
   isSymbol,
-  isAbsentSymbol,
   isDictionary as isDictionaryNode,
   numericValue,
   readBinding,
@@ -127,8 +126,8 @@ import {
 } from './ambient-chain.js';
 import {
   declaredBinders,
-  mapOwnIndexClause,
-  ownIndexClauseAt,
+  mapOperandParts,
+  outsidePartsAt,
   pointVariableNames,
   scopeForRebuild,
 } from './binding-sites.js';
@@ -359,28 +358,6 @@ export function defaultUnknown(
 // The rule lives in a leaf module so that `binding-sites.ts`, which cannot
 // import this file, reads the same candidates.
 export { implicitVariableCandidates };
-
-/**
- * The implicit variable of `D` and `Series` when it is not written
- * (`D(expr)`, `Series(expr)`, for example from `expr |> D`): the single
- * candidate of the expression(s), or `x` when there are several candidates
- * and one of them is `x`. `undefined` when there is no candidate, or several
- * candidates without `x`.
- *
- * The candidates are those of `implicitVariableCandidates`: the symbols
- * written in the expression, with or without a value. So after `x := 4`,
- * `D(x^3)` is the derivative with respect to `x`, as it is when `x` gets its
- * value after boxing. When nothing has a value, the result is that of
- * `defaultUnknown`.
- */
-export function defaultImplicitVariable(
-  ...exprs: ReadonlyArray<Expression>
-): string | undefined {
-  const names = implicitVariableCandidates(...exprs);
-  if (names.length === 1) return names[0];
-  if (names.length > 1 && names.includes('x')) return 'x';
-  return undefined;
-}
 
 /**
  * Operator heads whose evaluation is a pure expression-transformation step:
@@ -2271,19 +2248,26 @@ export function freeSymbolNames(
 }
 
 /** Every name bound by a binder anywhere within `expr` (its own bound names
- * plus those of every descendant), used to keep lambda inlining capture-safe. */
+ * plus those of every descendant), used to keep lambda inlining capture-safe.
+ * `bindsNames` gives the names that a node binds from those of its scope, as the
+ * hook of `rewriteWithBinders()` does. */
 export function collectBinderNames(
   expr: Expression,
   acc: Set<string> = new Set(),
-  seen: Set<Expression> = new Set()
+  seen: Set<Expression> = new Set(),
+  bindsNames?: (
+    node: Expression,
+    names: readonly string[]
+  ) => readonly string[]
 ): Set<string> {
   // A node reached through several operands is walked once, and a numeric store
   // holds only numbers.
   if (!isFunction(expr) || seen.has(expr)) return acc;
   if (expr._numericStore !== undefined) return acc;
   seen.add(expr);
-  for (const n of boundVariableNames(expr)) acc.add(n);
-  for (const op of expr.ops) collectBinderNames(op, acc, seen);
+  const names = boundVariableNames(expr);
+  for (const n of bindsNames?.(expr, names) ?? names) acc.add(n);
+  for (const op of expr.ops) collectBinderNames(op, acc, seen, bindsNames);
   return acc;
 }
 
@@ -2515,6 +2499,31 @@ export function inlineLambdaApplications(
   return inlined[0] !== ops[0] && appliedLiteral(rebuilt) !== undefined
     ? inlineLambdaApplications(rebuilt, budget, enclosing)
     : rebuilt;
+}
+
+/**
+ * The integrand `expr` of a definite integral over `variables`, with each call
+ * of a user function at one of these variables replaced by the body of the
+ * function. The check for a pole reads the divisors of the integrand, and a call
+ * hides those of the body: with `g(t) = 1/t^2`, the integral of `g(x)` over
+ * `[-1, 1]` is the one of `1/x^2`, `+oo`. A call that cannot be written in place
+ * (a recursive function) is kept.
+ */
+export function inlineCallsAtVariables(
+  expr: Expression,
+  variables: readonly string[]
+): Expression {
+  const avoid = new Set(variables);
+  return inlineLambdaApplications(expr, {
+    n: MAX_LAMBDA_INLINE,
+    avoid,
+    only: (call) =>
+      isFunction(call) &&
+      (appliedLiteral(call) ?? userFunctionLiteral(call)) !== undefined &&
+      call.ops.some((arg) =>
+        [...freeSymbolNames(arg)].some((name) => avoid.has(name))
+      ),
+  });
 }
 
 /**
@@ -2979,9 +2988,9 @@ function mapOperandsUnderBinders(
     // The bounds of a `Limits` clause and the collection of an `Element`
     // clause are outside the scope of the clause's own index
     // (`ownIndexClause()`, `binding-sites.ts`).
-    const own = ownIndexClauseAt(expr, i, binders);
-    if (own !== undefined)
-      return mapOwnIndexClause(op, own, binderNames, bindersIn(i), (o, b) =>
+    const parts = outsidePartsAt(expr, i, binders);
+    if (parts !== undefined)
+      return mapOperandParts(op, parts, binderNames, bindersIn(i), (o, b) =>
         f(o, b ?? binderNames)
       );
     return f(op, bindersIn(i));
@@ -3035,25 +3044,11 @@ function mapOperandsUnderBinders(
  * color, a list of records).
  */
 export function reduceStructuralIndex(expr: Expression): Expression {
-  return reduceStructuralReads(expr, false);
-}
-
-/**
- * Replace each read of a dictionary entry by a literal key in `expr`
- * (`Field(d, "k")`, `At(d, "k")`) by the value of the entry, as
- * `reduceStructuralIndex()` does, and leave a read by position (`At(l, 1)`,
- * `First(l)`, `Last(l)`) as it is. `D` uses it: the derivative has its own
- * rules for a selection by position (an absent element stays absent). For
- * the same reason, an entry whose value is absent (`Missing`, `NaN`) is not
- * read.
- */
-export function reduceKeyedRead(expr: Expression): Expression {
-  return reduceStructuralReads(expr, true);
+  return reduceStructuralReads(expr);
 }
 
 function reduceStructuralReads(
   expr: Expression,
-  keyedOnly: boolean,
   /** The variables of the binders of the original `expr` that enclose
    * `expr`, as in `resolveBoundSymbols()`. */
   binderNames: ReadonlySet<string> = EMPTY_NAME_SET
@@ -3062,15 +3057,15 @@ function reduceStructuralReads(
 
   const ops = expr.ops;
   const reduced = mapOperandsUnderBinders(expr, binderNames, (op, names) =>
-    reduceStructuralReads(op, keyedOnly, names)
+    reduceStructuralReads(op, names)
   );
   const self = reduced.every((op, i) => op === ops[i])
     ? expr
     : rebuildCall(expr, reduced);
 
-  const element = structuralRead(self, keyedOnly, binderNames);
+  const element = structuralRead(self, binderNames);
   if (element !== undefined) return element;
-  return (keyedOnly ? undefined : closedReadValue(self, binderNames)) ?? self;
+  return closedReadValue(self, binderNames) ?? self;
 }
 
 /**
@@ -3170,11 +3165,10 @@ function callsOnlyLibraryOperators(expr: Expression): boolean {
  */
 function structuralRead(
   expr: Expression,
-  keyedOnly: boolean,
   binderNames: ReadonlySet<string>
 ): Expression | undefined {
   if (!isFunction(expr)) return undefined;
-  const element = selectedElement(expr, keyedOnly, binderNames);
+  const element = selectedElement(expr, binderNames);
   if (element === undefined) return undefined;
   // An element read through a symbol was written in the scope of that
   // symbol's value: do not move it under a binder that would capture one of
@@ -3188,7 +3182,6 @@ function structuralRead(
 
 function selectedElement(
   expr: Expression & FunctionInterface,
-  keyedOnly: boolean,
   binderNames: ReadonlySet<string>
 ): Expression | undefined {
   const operator = expr.operator;
@@ -3203,7 +3196,7 @@ function selectedElement(
   if (!isLibraryOperator(expr)) return undefined;
 
   if (operator === 'First' || operator === 'Last') {
-    if (keyedOnly || expr.nops !== 1) return undefined;
+    if (expr.nops !== 1) return undefined;
     const items = positionalItems(containerLiteral(expr.op1, binderNames));
     if (items === undefined || items.length === 0) return undefined;
     return operator === 'First' ? items[0] : items[items.length - 1];
@@ -3215,15 +3208,10 @@ function selectedElement(
 
   if (isString(index)) {
     if (!isDictionaryNode(base)) return undefined;
-    const entry = base.get(index.string);
-    if (keyedOnly && entry !== undefined) {
-      if (isAbsentSymbol(entry) || (isNumber(entry) && entry.isNaN))
-        return undefined;
-    }
-    return entry;
+    return base.get(index.string);
   }
 
-  if (keyedOnly || operator !== 'At' || !isNumber(index)) return undefined;
+  if (operator !== 'At' || !isNumber(index)) return undefined;
   const items = positionalItems(base);
   if (items === undefined) return undefined;
   // A complex index (`1 + 2i`) is not a valid list position: decline rather
@@ -3444,6 +3432,42 @@ function canonicalValidOperandsOfInvalidTree(expr: Expression): Expression {
   });
   if (!changed) return expr;
   return expr.engine._fn(expr.operator, ops, { canonical: false });
+}
+
+/**
+ * The numeric approximation of `result`, the value of a handler that rewrites
+ * its operand exactly (`Expand`, `Simplify`), when `options` ask for one, and
+ * `result` otherwise. A result that is the call itself, left unevaluated, is not
+ * evaluated again.
+ */
+export function numericResult(
+  result: Expression | undefined,
+  options: Pick<EvaluateHandlerOptions, 'numericApproximation' | 'expression'>
+): Expression | undefined {
+  return needsNumericResult(result, options) ? result.N() : result;
+}
+
+/** Whether `numericResult()` approximates `result`. */
+export function needsNumericResult(
+  result: Expression | undefined,
+  options: Pick<EvaluateHandlerOptions, 'numericApproximation' | 'expression'>
+): result is Expression {
+  return (
+    result !== undefined &&
+    options.numericApproximation === true &&
+    !(isFunction(result) && result.operator === options.expression?.operator)
+  );
+}
+
+/** The handler `evaluate`, with its value approximated under a numeric request
+ * (`numericResult()`). */
+export function withNumericResult(
+  evaluate: (
+    ops: ReadonlyArray<Expression>,
+    options: EvaluateHandlerOptions
+  ) => Expression | undefined
+): typeof evaluate {
+  return (ops, options) => numericResult(evaluate(ops, options), options);
 }
 
 /**
@@ -3696,7 +3720,7 @@ function reduceProducerHeads(
   if (reduced.every((op, i) => op === ops[i])) return expr;
   const rebuilt = rebuildCall(expr, reduced);
   // The value of a producer can be a list whose element is read: `g(x)[1]`.
-  return structuralRead(rebuilt, false, binderNames) ?? rebuilt;
+  return structuralRead(rebuilt, binderNames) ?? rebuilt;
 }
 
 /**
@@ -3760,17 +3784,6 @@ export function normalizedUnknownsForSolve(
     }
     return result;
   }
-  return [];
-}
-
-/** Return the local variables in the expression.
- *
- * A local variable is a symbol that is declared with a `Declare`
- * expression in a `Block` expression.
- *
- */
-export function getLocalVariables(expr: Expression): string[] {
-  if (expr.localScope?.bindings) return [...expr.localScope.bindings.keys()];
   return [];
 }
 
@@ -4399,7 +4412,7 @@ export function withValueShield<T>(
     const def = assignedBindingOutsideBinders(
       ce,
       name,
-      mode === 'held' ? undefined : mode
+      mode === 'held' || mode === 'ended' ? undefined : mode
     );
     if (def !== undefined && 'value' in def) found.add(def.value);
   }
@@ -5053,15 +5066,6 @@ export function updateDef(
       )
     );
   }
-}
-
-export function placeholderDef(
-  ce: ComputeEngine,
-  name: string
-): BoxedDefinition {
-  return {
-    value: new _BoxedValueDefinition(ce, name, { type: 'function' }),
-  };
 }
 
 /**

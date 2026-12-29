@@ -118,10 +118,47 @@ an annotation is a promise about the data, not an unchecked override.
 
 ## Lazy collections
 
-Laziness is a depth property, not permission to skip operand evaluation.
-Evaluating a lazy collection resolves the operands required to define the view
-but does not materialize an unbounded or oversized sequence. Materialization,
-enumerability, and known length are separate facts.
+### Evaluation of collection values
+
+A bounded collection whose elements have observable effects is a value
+at the point of evaluation. Evaluate its sources once, then compute its
+elements once in order in the current activation and effect frame. Finish
+one ordinary value operand before evaluating the next. This rule applies
+to inline operands, arguments, results, bindings and nested rows, including
+numeric and asynchronous evaluation. A new invocation starts fresh.
+Reads of an evaluated value never repeat effects.
+
+A broadcast comparison visits both literals and views in operand order.
+For example, if the left operand increments a counter three times, the
+list on the right reads the updated counter. Descending comparisons
+preserve this order too. Canonicalization may reverse a pure comparison.
+
+Drawing, printing, writing outside the callback and calling a function
+that can do these things count as observable effects. Preserve the order
+of observations even when the consumer only needs a length. Held syntax,
+unchosen branches and structural inspection do no such evaluation.
+Parallel operations retain their own ordering rules.
+
+A finite source bounds a map or filter. Taking a finite prefix bounds the
+result even from an endless source. Unknown and endless sequences stay
+demand driven. Never walk a source to discover whether it ends. Pure
+collections can stay lazy whenever the result is unchanged. Direct host
+iteration of an unevaluated expression remains demand driven.
+
+Automatic capture uses `maxCollectionSize` across nested rows. A known
+oversize result fails before element effects. Otherwise stop at overflow
+and report `collection-size-limit`. Do not replay effects or publish a
+partial value. Explicit conversion, iteration limits, cancellation and the
+console display length have independent contracts. Keep collection kind,
+keys, errors and missing positions. An unresolved source is distinct from
+an empty collection.
+
+When listing a filter, keep the elements whose predicate is true and
+retain the warning for undecided predicates. A walk that cannot finish
+after starting effects propagates its error or gives `incomplete-collection`.
+An unindexed mapping that produces repeated values without keys needs an
+ordered list to retain every occurrence. Explicit conversion lifts the
+size limit on its immediate operand. Nested sources still finish first.
 
 An eager producer may declare `canEnumerate` when its elements can be walked
 without first replacing the expression with a materialized list. Unknown
@@ -174,9 +211,10 @@ to `[3, 1, 2]`, and `ArgMax(At(t, 1))` evaluates to `1`. The rule applies to:
 - the source slots (the slots typed as a collection) of `Map`, `Filter`,
   `Reduce`, `Scan`, `Any`, `All`, `TakeWhile`, `DropWhile`, `FlatMap`,
   `MaxBy`, `MinBy`, `ArgMax`, `ArgMin`, `Dedup` and `Differences`;
-- the collection of the first `Element` clause of a `Comprehension`, when it
-  does not mention the index of a clause (the parameter of a callback in it can
-  have that name);
+- the first domain of a `Comprehension`. Its index is out of scope in its
+  own domain, so a matching name reads the surrounding binding. Evaluate a
+  later domain once per visit from the preceding clauses. Inspect its bound
+  without running its effects. A possibly infinite domain stays demand driven;
 - a collection-typed operand at a numeric parameter of a lazy broadcastable
   operator (`Numerator`, `Denominator`, `NumeratorDenominator`), which then
   broadcasts over the value as it does over a literal list;
@@ -188,44 +226,58 @@ to `[3, 1, 2]`, and `ArgMax(At(t, 1))` evaluates to `1`. The rule applies to:
   member (`integer | list<integer>`) is evaluated first too, also in a nested
   view (`Reverse(Rest(q(1)))`).
 
-A source that is a view is evaluated once too when the view evaluates an
-operand that is not pure, at any depth: `Range(1, f())`, `Take(xs, f())`. Each
-facet of such a view (its finiteness, its count, its walk) evaluates `f()`
-again. This holds for the source slots and for the collection of the first
-`Element` clause. A view whose only effect is in its callback
-(`Map(f, Range(1, 3))`) is not such a source: its evaluation applies no
-callback. Nor is a `Tabulate` with such a dimension: it is lazy, and its
-evaluation does not evaluate its dimensions (CE-5151).
+A source that is a view over such an operand, at any depth, is evaluated once
+too (`isViewOverHeldEagerSource()`): `Dedup(Rest(h()))` is evaluated over
+`Rest([3, 1, 2])`, and a view with no end, such as `Cycle(h())`, stays lazy over
+`[3, 1, 2]`. An eager collection operation such as `Union(h(), {7})`
+also settles its pending call before a surrounding `Map` reads the set.
 
-Under a numeric request, the source is evaluated exactly, and the request
-applies to what the operator computes from the elements, as for a list literal:
-with `l` the list of `√2`, `√3` and `√5`, `Map(w ↦ Floor(w * w), Sort(l)).N()`
-is `[2, 3, 5]`, and the floats of the roots would give `[2, 2, 5]`. There are three
-exceptions. A call of a host operator that is not pure is evaluated with the
-request only, so that its effect runs once (`readsImpureHostSource()`). A source
-whose exact value is not a collection (a call that has a value only under a
-numeric request) is evaluated again with the request. A source that can compute
-a value from its own previous value (a loop, a sum, a recursive function, a term
-of a sequence, the power of a matrix, `Iterate`, `Scan`, `Reduce`, `Fold`,
-`FixedPoint`) is evaluated with the request only, because an exact rational can
-double in size at each step (`canFeedBack()`); a function that jumps then reads
-floats (CE-5173).
+Evaluate an effectful bound once before inspecting finiteness, counting or
+walking the result. This applies to `Range(1, f())`, `Take(xs, f())` and
+the dimensions of `Tabulate`. The generator expression of `Tabulate` is
+also an ordinary argument. Evaluate it once and call the resulting function
+for each cell in row order. A bounded view whose only effect is in its
+callback, such as `Map(f, Range(1, 3))` with an effectful `f`, computes
+its elements when evaluated.
 
-A source that reads a float has float elements in its exact value too, and their
-last digits can differ from those of its evaluation with the request. A callback
-that computes the same expression, `w ↦ w = Min(f(x))` over `f(x)`, must get the
-same digits:
+An operator that maps over its operands (`Add`, `Abs`, `Equal`) evaluates a view
+over a source that is not a collection value yet once too, whether or not it has
+an effect, in operand order, before it reads whether the view is finite
+(`_viewsOverHeldSource()`): `Map(f, g()) + 1` calls `g` once. When the result
+is a view (more than 100 elements), it holds the value of the source.
 
-- The callback of a `Map` that is not materialized is evaluated with the request
-  (`lazyMapNumericApproximation()`), so the source is evaluated with the request
-  too, and gives the float elements. The exact elements are kept
-  (`withRequestedFloats()`). The same applies to an operator with no callback,
-  such as `Dedup`, and to a view over the source, such as `Reverse(f(x))`.
-- The callback of `Reduce` or of a comprehension is evaluated exactly, and it
-  reads the exact value of the source as it is.
-- The predicate of `Filter` is evaluated exactly too. The value of the `Filter`
-  is then the list of the selected elements, with the floats of the request
-  (`filterWithRequestedFloats()`).
+Under a numeric request, a source that a function reads is evaluated exactly
+(`heldSourceOptions()`), because the function can need the exact elements:
+`Map(DigitSum, Sort([2^1000, 3])).N()` is `[3, 1366]`. The source is evaluated with
+the request in four cases:
+
+- The operator has no function (`Sort`, `Dedup`).
+- The source has an effect.
+- The source can compute a value from its own previous value (a loop, a sum, a
+  recursive function, `Iterate`, `Reduce`), because an exact rational can double in
+  size at each step (`canFeedBack()`).
+- The operator is a `Map` that stays lazy, and the source reads a float. Such a
+  `Map` evaluates its callback with the request, and every other callback is
+  evaluated exactly. The last digits of a float depend on the order of the
+  operations, so a callback that computes the same expression as the source,
+  `Map(w ↦ w = Min(d(0.8)), d(0.8))`, must be evaluated as the source is.
+
+Nothing records the exact value of an element: an element of one of these sources
+can be rounded before a function reads it, and `N(Evaluate(…))` reads the exact
+one (`ARCHITECTURE.md`, "What `.N()` promises"). A source that is a collection
+value already, such as a list literal of exact numbers, is not evaluated, and its
+elements stay exact.
+
+The elements of `Filter`, `TakeWhile`, `DropWhile`, `Scan`, `Differences`,
+`Iterate` and a comprehension, and of a view over one of them
+(`Reverse(Filter(xs, p))`), are computed when they are read, so they can be exact
+also under a numeric request (`givesExactElements()`). The request applies to what is given back:
+
+- An element that an operator gives as its value is approximated:
+  `Max(Filter([1/3, Sin(1)], p)).N()` is `0.841…` (`_approximatedRead()`).
+- When the collection is itself the value, the value is
+  `Map(_1 ↦ NumericApproximation(_1), xs)` (`approximatedElements()`). A lazy
+  operator that has this map as its source reads `xs` (`withoutRounding()`).
 
 If the value of the source is an error, the error is the value of the node,
 with a breadcrumb that names the operator and the operand. If the value cannot
@@ -240,16 +292,16 @@ its value prints after an evaluation. At a source slot, the operand can have any
 type: with `h` declared `() -> any`, `Join(h(), [4])` prints as written. At
 another slot, only an operand typed as a collection counts: `Range(1, f(2))`
 with `f(2)` typed `any` prints its elements. The source of a nested view counts
-too (`Reverse(Rest(h()))`), except where the evaluation keeps the call in its
-value, because the preview is how that value prints. This is the case of a view
-nested in a lazy operator when its source is typed as a collection
-(`Dedup(Rest(h()))` with `h` declared `() -> list`), of an operand of a lazy
-operator that is not a source (the initial value of `Scan`), and of every call in
-a comprehension other than one that is itself the collection of the first clause.
-The implementation is
+too (`Reverse(Rest(h()))`, `Dedup(Rest(h()))`): the evaluation evaluates it once
+and keeps its value, so `Dedup(Rest(h()))` evaluates to a view over `[3, 1, 2]`,
+and a print of that value does not call `h`. A call that the evaluation keeps in
+its value does not count, because the preview is how that value prints. This is
+the case of an operand of a lazy operator that is not a source (the initial value
+of `Scan`), and of a call in a comprehension that is not in the collection of the
+first clause. The implementation is
 `heldEagerSources()`, `materializesAfterOperands()`,
-`previewHoldsEagerOperand()` and `hasUnsettledPreviewSource()` in
-`boxed-expression/boxed-function.ts`.
+`previewHoldsEagerOperand()`, `isViewOverHeldEagerSource()` and
+`settlesHeldSource()` in `boxed-expression/boxed-function.ts`.
 
 A cell of a mutable array, a field of an object and an argument of an evaluated
 call of a type with no constructor (`R(…)` after `type R = record{…}`) hold the
@@ -267,28 +319,9 @@ its value is used at the next elements while no write happens between two
 elements: in `Map(j ↦ At(Abs(C), j), Range(1, n))`, `Abs(C)` is evaluated once
 per walk, not `n` times. A value is kept when it is a collection, or when
 the sub-expression reads a collection (`Min(d)` for a list `d`): both cost a
-time that grows with the length of the collection. A kept value that is
-evaluated in the walk is evaluated once, and that result is kept too: a
-branch condition evaluates the values of the operands of its relation again
-(`Which(k = Min(d), …)`). A read by position (`at()`) is not a walk and
-evaluates the sub-expression each time.
+time that grows with the length of the collection. A read by position (`at()`) is
+not a walk and evaluates the sub-expression each time.
 The implementation is `boxed-expression/walk-invariant-values.ts`.
-
-A read of a view can evaluate its callback again: no rule says that a
-position is evaluated once. A callback with an effect is legal, and the
-effect happens at each read that evaluates the position. With a function
-`t1()` that adds 1 to `n` and returns 1, two statements that each read
-`sum(map(x => x + t1(), [1, 2, 3]))`, a view that is not assigned, add 6
-to `n`. The element memo (below) and the draw sets of
-`docs/RANDOMNESS-MODEL.md` can keep a value between two reads; a program
-does not rely on them to prevent an effect. `ListFrom(view)` gives a list,
-and a later read of the list evaluates no callback. An assignment lists a
-finite view whose callback has an effect (`docs/RANDOMNESS-MODEL.md`, §6),
-and a finite view that reads a variable (`docs/SCOPING-MODEL.md`, "Callable
-resolution"), so the callbacks of `let s = map(x => x + t1(), [1, 2, 3])`
-run at the assignment, and two reads of `s[2]` or of `sum(s)` add nothing
-to `n`. Decision of the user, 2026-11-25, for the reads of a view that is
-not assigned.
 
 The argument of a function of the host is another place where a finite view
 becomes a list: a function declared with `ce.declare()` and an `evaluate`

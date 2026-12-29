@@ -33,6 +33,20 @@ of compiled code", allows is not a finding. In a second review round, which
 reads only the delta of the round-1 fixes, report only regressions that those
 fixes caused.
 
+## Assumption review
+
+If the diff adds another exception, duplicates a decision or reconstructs
+discarded information, what observable behavior requires it? When the cost
+looks disproportionate, flag the tradeoff and a simpler rule separately from
+defect findings for the author to raise with the user. Stay within the review
+scope above. See [Assumption review](../AGENTS.md#assumption-review).
+
+For a behavioral change, can you derive the expected result from the
+documented rule? Check the original failure and a nearby control. Look
+for lost independent coverage, assertions that preserve an incidental
+implementation detail and branches that the rule makes redundant.
+See [Test behavior from the rule first](../AGENTS.md#test-behavior-from-the-rule-first).
+
 ## Automated trap scan
 
 Run this once on the changed files under `src/`. It is a read-only search, not a
@@ -65,8 +79,8 @@ there.
   stays symbolic for an exact operand (`ln(2)` stays `Ln(2)`); it computes a
   float only under `numericApproximation` (`.N()`) or for a float operand. Use
   `isExact` to decide. See
-  [the numerical evaluation contract](../ARCHITECTURE.md#what-n-promises-user-decision-2026-09-30).
-  ([exactness contract](../ARCHITECTURE.md#what-n-promises-user-decision-2026-09-30).)
+  [the numerical evaluation contract](../ARCHITECTURE.md#what-n-promises-user-decision-2026-12-27).
+  ([exactness contract](../ARCHITECTURE.md#what-n-promises-user-decision-2026-12-27).)
 - **A function that jumps** (`Floor`, `Ceil`, `Round`, `Truncate`, `Fract`,
   `Mod`, `Sign`, `Heaviside`, the comparisons) uses the exact value of an exact
   operand under `.N()`, and returns a float.

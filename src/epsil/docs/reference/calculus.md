@@ -266,7 +266,7 @@ MathJSON `JacobianMatrix` · `(fs: any, variables: any?) -> value`
 
 JacobianMatrix(fs, variables): the matrix of partial derivatives ∂fᵢ/∂xⱼ, one row per function and one column per variable.
 
-`fs` is a list of expressions. A single (non-list) expression is the gradient case: the result is the flat vector [∂f/∂x₁, …, ∂f/∂xₙ].
+`fs` is a list of expressions, or an expression whose value is a list. Any other expression is the gradient case: the result is the flat vector [∂f/∂x₁, …, ∂f/∂xₙ].
 
 `variables` is a list of symbols and may be omitted, in which case the free variables of `fs` are used, in lexicographic order.
 
@@ -525,7 +525,7 @@ residue(exp(z)/z^2, z, 0)
 MathJSON `Series` · `(expression, variable: symbol?, point: value?, order: number?) -> number`
 
 - argument 1 — The expression as written. Use Evaluate to insert a value or ReleaseHold to splice held syntax. Sample: `sin(x)`.
-- `variable` — The variable of the expansion; by default, the single symbol of the expression, or `x` among several; with several symbols and no `x`, the call stays unevaluated.
+- `variable` — The variable of the expansion; by default, the single symbol of the expression, or `x` among several; with several symbols and no `x`, or a function literal, the call stays unevaluated.
 - `point` — The point of the expansion, possibly `Infinity`; by default, 0. Sample: `0`.
 - `order` — The order of the last term kept, in powers of the distance to the point (of `1/x` at infinity), after which a `BigO` term stands; by default, 5. Sample: `3`.
 

@@ -13,11 +13,12 @@ import { canonicalMultiply, canonicalDivide } from './arithmetic-mul-div.js';
 import { canonicalPower, canonicalRoot } from './arithmetic-power.js';
 import { flatten } from './flatten.js';
 import { canonicalNegate } from './negate.js';
+import type { NumericOperator } from './kind-admission.js';
 import { checkArity, checkNumericArgs } from './validate.js';
 import { isExpression, isFunction, isNumber } from './type-guards.js';
 import { registerNumericCanonicalHandler } from './numeric-canonical-registry.js';
 import { readJuxtaposition } from './invisible-operator.js';
-import { productMayHaveMatrix } from './matrix-operand.js';
+import { isTensorProductOperand, productMayHaveMatrix } from './matrix-operand.js';
 import {
   shadowsLibraryNameInOperand,
   withCallsBoundByName,
@@ -30,19 +31,20 @@ import { logOperandMayThread } from './logarithm.js';
  * without looking up their definition, and each of their library definitions
  * has a `canonical` handler that calls it too (`numericCanonicalHandler`).
  */
-export const NUMERIC_CANONICAL_NAMES: ReadonlySet<string> = new Set([
-  'Add',
-  'Multiply',
-  'Negate',
-  'Square',
-  'Sqrt',
-  'Exp',
-  'Ln',
-  'Log',
-  'Power',
-  'Root',
-  'Divide',
-]);
+export const NUMERIC_CANONICAL_NAMES: ReadonlySet<string> =
+  new Set<NumericOperator>([
+    'Add',
+    'Multiply',
+    'Negate',
+    'Square',
+    'Sqrt',
+    'Exp',
+    'Ln',
+    'Log',
+    'Power',
+    'Root',
+    'Divide',
+  ]);
 
 /**
  * The canonical operands of a product whose operands `ops` are not canonical
@@ -66,8 +68,8 @@ export const NUMERIC_CANONICAL_NAMES: ReadonlySet<string> = new Set([
  * `g(x)·k(x)·g(x)` became `k(x)·g(x)·g(x)` before the outer product saw the
  * matrix. After the splice, the outer product sorts all the factors at once
  * (`sortProductOperands()` in `order.ts`), so it keeps the order of the
- * factors that can be matrices. The matrix product is associative, so the
- * splice does not change the value.
+ * factors that can be matrices. A right-hand product of possible vectors
+ * keeps its grouping because a vector product is entrywise.
  *
  * The splice is done only when the product can have a matrix factor
  * (`productMayHaveMatrix()`). Otherwise each nested product is made
@@ -94,8 +96,16 @@ export function canonicalProductOperands(
   if (ops.some(mentionsEllipsis)) return undefined;
   const nodes = ops.map((x) => factorNode(ce, x, scope));
   const factors = nodes.flatMap((node) => spliceList(ce, node, scope));
-  if (productMayHaveMatrix(factors)) return factors;
+  if (canSpliceProduct(factors)) return factors;
   return nodes.map((node) => nodeCanonical(ce, node, scope));
+}
+
+function canSpliceProduct(factors: readonly Expression[]): boolean {
+  if (!productMayHaveMatrix(factors)) return false;
+  // The splice crosses signs and quotients too. Canonicalize from the
+  // inside out when any of the products could change axes.
+  const arrays = factors.filter(isTensorProductOperand);
+  return arrays.length < 3 || arrays.every((x) => x.type.facts.matrix);
 }
 
 /**
@@ -305,7 +315,7 @@ function nodeCanonical(
       return canonicalOperation(
         ce,
         'Multiply',
-        productMayHaveMatrix(factors)
+        canSpliceProduct(factors)
           ? factors
           : node.children.map((child) => nodeCanonical(ce, child, scope))
       );
@@ -376,29 +386,11 @@ export function canonicalNumericOperator(
   canonicalOps: ReadonlyArray<Expression>,
   metadata?: Metadata
 ): Expression | null {
-  let ops: ReadonlyArray<Expression> = [];
-  // `kindHook` for the arithmetic operators of the value kinds: a value of a
-  // kind whose head declares that hook is admitted as an operand (a residue
-  // class). `Ln`, `Log` and `Exp` admit a value of a kind admitted as a
-  // number (`carrier`), as `Sin` does. `Exp(x)` is rewritten to
-  // `Power(e, x)` below, so the evaluation gives such a value to the
-  // `power` hook of its kind, with the base `e`. For this reason `Exp`
-  // admits such a value only when its kind declares a `power` hook:
-  // `Power` refuses the value of a kind without one at evaluation.
-  if (name === 'Add' || name === 'Multiply')
-    ops = checkNumericArgs(ce, canonicalOps, {
-      flatten: name,
-      kindHook: name === 'Add' ? 'add' : 'multiply',
-    });
-  else if (name === 'Negate' || name === 'Square' || name === 'Sqrt')
-    ops = checkNumericArgs(ce, canonicalOps, {
-      count: 1,
-      kindHook: name === 'Negate' ? 'negate' : 'power',
-    });
-  else if (name === 'Exp')
-    ops = checkNumericArgs(ce, canonicalOps, { count: 1, carrier: 'power' });
-  else if (name === 'Ln' || name === 'Log') {
-    ops = checkNumericArgs(ce, canonicalOps, { carrier: true });
+  // The operands that each operator admits are in the table `NUMERIC_OPERATORS`
+  // (`kind-admission.ts`).
+  if (!NUMERIC_CANONICAL_NAMES.has(name)) return null;
+  let ops = checkNumericArgs(ce, name as NumericOperator, canonicalOps);
+  if (name === 'Ln' || name === 'Log') {
     if (ops.length === 0) ops = [ce.error('missing')];
     // The base is optional, so `Ln` and `Log` take one or two operands
     // (`Ln(a, b)` is `Log(a, b)`). An operand after the base is an
@@ -407,16 +399,13 @@ export function canonicalNumericOperator(
     // operands, and the aliases `Lb` and `Lg` keep theirs too (`Lb(8, 3)`
     // is `Log(8, 2, 3)`). Evaluation reads only the first two operands.
     else if (ops.length > 2 && ce.strict) ops = checkArity(ce, ops, 2);
-  } else if (name === 'Power' || name === 'Root')
-    ops = checkNumericArgs(ce, canonicalOps, { count: 2, kindHook: 'power' });
-  else if (name === 'Divide') {
+  } else if (name === 'Divide') {
     // Note: Divide can have more than one argument, i.e.
     // Divide(a, b, c) = a / b / c
     // But it needs at least two arguments
-    ops = checkNumericArgs(ce, canonicalOps, { kindHook: 'divide' });
     if (ops.length === 0) ops = [ce.error('missing'), ce.error('missing')];
     if (ops.length === 1) ops = [ops[0], ce.error('missing')];
-  } else return null;
+  }
 
   // A `Spread` operand (`Add(...t)`) defers the whole numeric route to the
   // generic operator route: the canonical constructors below (the

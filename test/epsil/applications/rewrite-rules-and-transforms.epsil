@@ -379,11 +379,9 @@ check(
   replaceAll(x^2 + x^5, Rule(x^_n, _n * x^(_n - 1))),
   5x^4 + 2x,
 )
-// `replaceAll` matches the name of a variable as written: the expression in
-// a local is read with `evaluate` (evaluation.md, "Asking for a value
-// explicitly").
+// A whole name and an explicit request supply the same expression.
 let stored = x^2 + 1
-check("a name is matched as written", replaceAll(stored, Rule(x, 3)), stored)
+check("a name supplies its value", replaceAll(stored, Rule(x, 3)), 10)
 check("evaluate reads the value", replaceAll(evaluate(stored), Rule(x, 3)), 10)
 
 // cos^4 + sin^2 with cos^2 -> 1 - sin^2: one pass rewrites both powers of
@@ -841,7 +839,8 @@ let rationalCases = [
   ("factor 1", factor(x^4 - 5x^2 + 4), (x - 2) * (x - 1) * (x + 1) * (x + 2)),
   (
     "factor 2",
-    factor(x^6 - 1, x),
+    // Compare both expressions in the scope of the same x.
+    evaluate(factor(x^6 - 1, x)),
     (x - 1) * (x + 1) * (x^2 - x + 1) * (x^2 + x + 1),
   ),
   ("expand", expand((x + 2)^3 * (x - 1)), x^4 + 5x^3 + 6x^2 - 4x - 8),

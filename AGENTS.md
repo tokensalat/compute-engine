@@ -54,6 +54,97 @@ a formula argument right or wrong, and before you change a substitution.
 The cases, with examples and the functions that implement them, are in
 [docs/SCOPING-MODEL.md](docs/SCOPING-MODEL.md), "The arguments of a call".
 
+## An example with an unclear answer
+
+An unclear answer to an example means that a rule is unclear. Fix the rule, not
+the example. The answer to one corner case matters less than a result that is
+consistent and easy to predict.
+
+1. Find the general rule that should answer the example. Look for the rule of the
+   whole family (how arguments are evaluated), not of one operator.
+2. If the rule is unclear, reword it so that it answers the example and the others
+   like it. The new wording does not name the example and adds no exception.
+3. If it cannot be reworded without an exception, the rule is probably wrong. Look
+   for a simpler rule, also when some answers change, and propose it to the user
+   as the next section says.
+4. Make the code follow the rule, preferably by removing special cases. The
+   example becomes a test only when it shows the rule better than the existing
+   tests do.
+5. If the rule was clear and the code breaks it, it is an ordinary bug. Fix it
+   where the rule is applied. If the fix needs special handling for the example,
+   do not make it: record the limitation.
+
+Ask the user about a rule, never about the answer to one example. A recorded user
+decision about one example is not a rule: when it needs an exception to a general
+rule, treat it as step 3.
+
+## Assumption review
+
+The cost of implementing a decision is new evidence about its merits. When a
+fix or review reveals disproportionate complexity, ask which behavior users
+need and what would happen if we simplified it. Revisit even a documented
+contract or an explicit user decision when new evidence warrants it. Keep
+the current rule in force until the user approves a change.
+
+Look for repeated fixes to the same distinction, exceptions that break other
+plausible programs, or two implementations that must reconstruct the same
+discarded information. Pay particular attention when explaining the result
+requires explaining how the engine stores or evaluates a value. For example,
+should two lists with the same elements print differently because only one
+was materialized? Check what users would lose before recommending a change.
+
+In **every architectural investigation**, compare a local repair, a structural
+change that preserves behavior, and at least one simpler rule that changes
+behavior. If the simpler rule loses an essential guarantee, show the program
+that needs it. Apply the same comparison to a costly assumption found during
+a fix, in proportion to the change.
+
+Raise the question in the report to the user. Keep it short.
+
+- State the observable rule and its purpose. Cite the decision if known and
+  label any inferred motivation.
+- Show a representative example under both rules and the new evidence of
+  cost or fragility. Distinguish measured costs from estimates.
+- Say what users gain and lose, what code or checks could go away, what
+  compatibility costs remain, and which option you recommend.
+
+Continue small, sound fixes and independent work. Ask the user before a
+substantial expansion whose sole purpose is to preserve the questioned
+distinction. Follow the existing witness and issue rules below. An assumption
+review alone neither files a defect nor changes its priority.
+
+## Test behavior from the rule first
+
+For a bug fix or a change in behavior, work in this order.
+
+1. **Find the rule.** Name the observable result and its home in the
+   architecture or a focused model. Reuse an existing rule. If it is
+   missing or ambiguous, clarify it there with a small example. Apply
+   [Assumption review](#assumption-review) when the rule itself is costly.
+   Keep an approved rule and its tests in force until the user changes it.
+2. **Choose the examples.** Write down the expected result before running
+   the implementation. Include a nearby control that distinguishes the rule
+   from a plausible alternative. For example, reading one saved sample
+   twice reuses its draws, while two calls produce independent samples.
+   Check effects and their order when the answer alone cannot tell.
+3. **See the failure.** Use an existing test if it already expresses the
+   rule. Otherwise add the smallest test that does. Run it before changing
+   the implementation and check that it fails for the intended reason.
+   If it passes, investigate the witness and the test before editing code.
+   For a refactor that preserves behavior, start with passing controls.
+4. **Make the rule pass and simplify.** Apply the rule at the shared
+   decision point. Remove obsolete branches, duplicated checks and
+   reconstruction made unnecessary by the change. Rerun the examples and
+   the affected tests, including other execution paths the rule covers.
+
+An old test records an expectation. If it conflicts with the rule, resolve
+the conflict before preserving either behavior in code. Replace superseded
+expectations, consolidate duplicates and retain independent coverage in
+mixed tests. Explain any changed snapshot from the rule. Report the failing
+example, the passing checks and what was simplified. Say when a failure
+could not be reproduced. Documentation and tooling edits that do not
+change behavior need only their relevant checks.
+
 ## Working rules
 
 - Preserve other sessions' edits. Do not commit or publish without explicit user
@@ -86,10 +177,12 @@ The cases, with examples and the functions that implement them, are in
   A compiled-code difference with a `crafted` witness is one line in the
   known-limitations list of `docs/COMPILATION-MODEL.md` instead. A defect is
   not queued in a handoff file or in a report. The Bug Review Board picks the
-  work; an agent takes the next item from `node scripts/issues.mjs backlog`. A
-  fix needs a user decision only when no option is clearly sound, or when the
-  fix changes a documented contract; the issue is then `needs-decision` and
-  states the options with an example.
+  work; an agent takes the next item from `node scripts/issues.mjs backlog`. An
+  issue with a `crafted` witness is not in that list: fix one only when the fix
+  removes more source code than it adds, or when the board gives it a release. An
+  issue is `needs-decision` only when a general rule must change ("An example
+  with an unclear answer", step 3): it states the current rule, the simpler rule
+  and an example of each.
 - Compiled code gives the interpreter's value within the caveats of
   `docs/COMPILATION-MODEL.md`, "Caveats of compiled code": the precision of the
   target, and `NaN`, `0`, `±Infinity`, `undefined`, a throw or a decline where
@@ -151,9 +244,8 @@ The cases, with examples and the functions that implement them, are in
   removed, or a wrong value is fixed with a handler, only for a `corpus` or
   `plausible` witness. A `crafted` witness gets a decline or a
   known-limitations line, and is never a question for the user, in a report,
-  an entry or a review finding: each answer to such a question adds a handler
-  for a case that no real expression reaches. A question to the user names its
-  `corpus` or `plausible` witness, and an unanswered question means "decline".
+  an entry or a review finding. It can show that a rule is unclear: follow "An
+  example with an unclear answer".
   When the agent cannot tell `plausible` from `crafted`, it writes a
   known-limitations line marked `plausible?` with the one-or-two-line program;
   the user sweeps those lines.

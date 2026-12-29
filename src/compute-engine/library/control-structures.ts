@@ -1,5 +1,4 @@
 import { programName, writtenName } from '../../common/program-names.js';
-import { rederiveReadersOfRedeclared } from './redeclaration.js';
 import { beforeScopeWrite } from '../boxed-expression/definition-restore-point.js';
 import { noteScopeDeclaration } from '../scope-declaration-count.js';
 import { isMultiPosition, selectionWrite } from './selection-write.js';
@@ -9,11 +8,7 @@ import {
 } from '../engine-type-resolver.js';
 import { hasAsyncOnlyApplication } from '../boxed-expression/async-only-descendants.js';
 import { initializationType } from '../boxed-expression/proved-absent-domain.js';
-import {
-  isStandInScope,
-  lookupRecord,
-  recordOfScope,
-} from '../scoped-registry.js';
+import { lookupRecord, recordOfScope } from '../scoped-registry.js';
 import { assertDeclarationName } from '../engine-declarations.js';
 import {
   beforeProgramDeclarations,
@@ -38,18 +33,18 @@ import { isLiteralUnitOperand } from '../boxed-expression/operand-evaluation.js'
 import {
   isBinderVariable,
   detachedDefinition,
+  keptDefinition,
+  programBindings,
   markCallableHome,
   notePrecedingDefinition,
-  noteReplacedFunction,
   noteReplacedVariable,
   sameBindingDef,
-  withCallableBinding,
 } from '../boxed-expression/binders.js';
 import {
   canonicalValueOperand,
   isAbsentScalarSymbol,
+  isMappedNumberApplication,
   isUntypedAtCollectionSlot,
-  nonBooleanOperandError,
 } from '../boxed-expression/validate.js';
 import { BoxedType } from '../../common/type/boxed-type.js';
 import {
@@ -109,12 +104,11 @@ import {
 } from '../boxed-expression/type-test-narrowing.js';
 import {
   binderBoundAt,
-  clauseOperandShadow,
+  outsidePartsAt,
+  someOperandPart,
   declaredBinders,
   type DeclaredBinders,
-  flatBoundIndexAt,
   OWN_INDEX_OUTSIDE_BINDERS,
-  ownIndexClauseAt,
   rangeElementIndexType,
 } from '../boxed-expression/binding-sites.js';
 import {
@@ -148,7 +142,6 @@ import {
   typeCouldBeCollection,
   typeCouldBeUnkeyedCollection,
   comprehensionClausesAreImpure,
-  isCollectionShaped,
   isWalkableFiniteCollection,
   mayCarryDimensions,
   nanPoint,
@@ -232,9 +225,12 @@ import {
   isErrorTypedWithoutErrorValue,
 } from '../boxed-expression/error-typed-operand.js';
 import {
+  failedWalkErrorSince,
   incompleteWalkCount,
+  missedElementsSince,
   noteFailedWalk,
   noteIncompleteWalk,
+  withUndecidedElements,
 } from '../boxed-expression/incomplete-walks.js';
 import { admissionOf } from '../boxed-expression/value-membership.js';
 import {
@@ -292,12 +288,7 @@ import {
 } from '../boxed-expression/match-dispatch.js';
 import { MAX_ACCEPT_STEPS } from '../boxed-expression/match.js';
 import { recordCaseBody } from '../boxed-expression/match-case-types.js';
-import { exactOperandOfRoundedSign } from '../boxed-expression/exact-operand.js';
 import { isTransitivelyPure } from '../boxed-expression/transitive-purity.js';
-import {
-  exactComparisonOperands,
-  recordOperands,
-} from '../boxed-expression/operand-record.js';
 import {
   completelyListedOperand,
   hasListingEffect,
@@ -308,21 +299,10 @@ import {
   recordPendingValues,
   recordsPendingValues,
 } from '../boxed-expression/pending-values.js';
-import { withConstantDeclaration } from '../boxed-expression/held-constants.js';
 import {
-  exactSourceOf,
-  mayBeRounded,
-  readsRoundedParameter,
-} from '../boxed-expression/constraint-subject.js';
-import {
-  comparisonBesideWrittenList,
-  evaluateChainForCondition,
-  isNearTiePair,
-} from './relational-operator.js';
-import {
-  isExactConstantExpression,
-  roundingCrossesBound,
-} from '../boxed-expression/compare.js';
+  withConstantDeclaration,
+  noteProgramName,
+} from '../boxed-expression/held-constants.js';
 import {
   assignLoopIndex,
   bindIndexAuthoritatively,
@@ -2496,30 +2476,13 @@ function isNumericValueType(t: Type): boolean {
 }
 
 /**
- * The value a false restriction answers for `expr`: the absence marker of
- * the value's own type, `NaN` for a number, a point of `NaN` coordinates
- * for a point (a tuple of numbers, `pointArity()`), and `Missing`
- * otherwise (user decisions 2026-09-25 and 2026-11-03). One rule for
- * absence, then: every operator answers the marker of its codomain for an
- * absent operand (`docs/ERROR-MODEL.md`, §2 rule 4), and a restriction
- * answers the marker of its value. Before, a restriction masked every value
- * to `Missing`, so a masked NUMBER read as `Missing` on the route that held
- * the restriction and as `NaN` on the route that evaluated it fresh
- * (`2·x{c}` versus `2·Missing`).
- *
- * A boolean value (a relation, a region of a plot) masks to `False`: the
- * logic is two-valued, so the absent boolean is `False`, as the cell of a
- * relation arm under a list of conditions is (`unmatchedCell()`), and
- * `If(c, x > 0)` in a condition reads as `c ∧ x > 0` (user decision
- * 2026-11-02, two-valued comparisons; corpus row neyret/xhlkk7k9aq, whose
- * condition is `If(c_2 < 1, 0 < If(c_1 < 1, 1))`).
+ * A false scalar restriction masks the whole value. Numbers give NaN,
+ * points keep their arity with NaN coordinates, and booleans give False.
+ * Thus `If(c, x > 0)` in a condition behaves like `c ∧ x > 0`.
+ * Other values, including whole lists, give Missing.
  */
 function maskedValue(ce: ComputeEngine, expr: Expression): Expression {
   if (isNumericValueType(expr.type.type)) return ce.NaN;
-  // A point (a tuple of numbers) masks to the point of `NaN` coordinates of
-  // its arity, the absent value of the domain of a point
-  // (`docs/ERROR-MODEL.md`, "`Missing` is a result only", rule 2), as a
-  // read out of range of a list of points gives.
   const n = pointArity(expr.type.type);
   if (n !== undefined) return nanPoint(ce, n);
   return unmatchedCellKind(expr.type.type) === 'boolean'
@@ -2536,20 +2499,10 @@ function nanPointType(n: number): Type {
 }
 
 /**
- * The value of a POSITION that an element-wise selection or a mask does not
- * select, from the type `t` of the value at that position: `NaN` for a
- * number, a point whose coordinates are all `NaN` for a point (a plotter
- * skips such a point, as Desmos skips an undefined element), `False` for a
- * boolean (a relation arm is a region of a plot, and the region is not
- * drawn there), the colour `Rgb(NaN, NaN, NaN)` for a colour (a plotter
- * reads a colour with a channel that is not finite as "no colour here"),
- * and `Missing` otherwise. A position is never `undefined` and never needs
- * `IsMissing` or `Coalesce` to be read (selection rule of 2026-11-02,
- * `docs/BROADCAST-MODEL.md`, which reverses the decision of 2026-10-18 that
- * a point cell with no match is absent; the boolean and colour cells are
- * from the two-valued comparisons of 2026-11-02, Tycho item 189 for the
- * colour). A scalar condition that is false selects no arm WHOLE, and gives
- * `maskedValue()` instead.
+ * Keep a position even when no clause selects it. Plotters skip points
+ * with NaN coordinates and colors with nonfinite channels. A masked
+ * relation is false at that position. A scalar restriction instead masks
+ * the whole value with `maskedValue()`.
  */
 function unmatchedCell(ce: ComputeEngine, t: Readonly<Type>): Expression {
   if (isNumericValueType(t as Type)) return ce.NaN;
@@ -2808,346 +2761,38 @@ function restrictionCollectionHandlers(): CollectionHandlers {
 }
 
 /**
- * The catchable error for a scalar condition that evaluated to the `Missing`
- * symbol (an absent guard). Distinct from an UNDECIDED condition, which leaves
- * the conditional inert: absence is a runtime DATA state that can never become
- * decidable, so branching on it is a genuine fault and yields an error
- * expression the host can render or catch.
- */
-/**
- * The relational heads whose operands a branch condition compares.
+ * Evaluate the condition of an `If`/`Which` for the selection of a branch: the
+ * value of the condition, as anywhere else, with an absent value (`Missing`)
+ * read as `False`.
  *
- * An undefined numeric operand (`NaN`) of a relation gives
- * the relation its IEEE 754 value, and a branch on it uses that value as it
- * uses any other: an ordered comparison (`Less`, `LessEqual`, `Greater`,
- * `GreaterEqual`) or an `Equal` is `False`, so the branch takes its next arm,
- * as in Desmos (user decision 2026-10-20, Tycho rows 411 and 413); a
- * `NotEqual` is `True`, so the branch takes its first arm (user decision
- * 2026-10-23; from 2026-09-03 to that date it took no arm).
- */
-const BRANCH_RELATIONS: ReadonlySet<string> = new Set([
-  'Less',
-  'LessEqual',
-  'Greater',
-  'GreaterEqual',
-  'Equal',
-  'NotEqual',
-]);
-
-/**
- * The value of a branch condition, read two-valued: an absent value
- * (`Missing`) is `False`. The logic is two-valued: an absent
- * condition is not a third truth value, and the branch takes its next arm
- * (the else arm, or the absent value of the domain of the arm), as Desmos
- * does: `\{u<1:5,7\}` is 7 when `u` is undefined (user decision 2026-11-02,
- * two-valued comparisons, `docs/ERROR-MODEL.md`). Every other value is kept.
- */
-function twoValued(value: Expression): Expression {
-  const s = sym(value);
-  return s === 'Missing' ? value.engine.False : value;
-}
-
-/**
- * Evaluate the condition of an `If`/`Which` for branch selection: exactly
- * what `cond.canonical.evaluate()` answers (errors, element-wise lists and
- * inert symbolic forms included), with an absent value read as `False`
- * (`twoValued`).
- *
- * A relation with an undefined operand (`NaN`, `Missing`)
- * is `False` (`True` for `≠`), and the branch uses that value as it uses
- * any other: `If(0/0 > 0, 1, 0)` is `0` and `If(0/0 ≠ 0, 1, 0)` is `1` (user
- * decisions 2026-10-20, Tycho rows 411 and 413, 2026-10-23 and 2026-11-02).
+ * The logic is two-valued: an absent condition is not a third truth value, and
+ * the branch takes its next arm (the else arm, or the absent value of the
+ * domain of the arm), as Desmos does: `\{u<1:5,7\}` is 7 when `u` is
+ * undefined (`docs/ERROR-MODEL.md`, "A comparison is two-valued"). A relation
+ * with an undefined operand (`NaN`, `Missing`) is `False`, and `True` for `≠`.
  * Compiled code takes the same arm for a present operand; over an absent
  * operand its value is unspecified (docs/COMPILATION-MODEL.md, "Caveats of
  * compiled code").
  *
- * The walk reproduces the ordinary evaluation of the condition:
- * - A relation evaluates its operands left to right and then itself over
- *   the values; an error in an operand propagates through the relation as
- *   it always did, and a collection-shaped operand gives the element-wise
- *   list the relation always gave (a NaN CELL then takes the else cell on
- *   both lanes, measured 2026-09-03 — `evaluateElementwiseSelection` owns
- *   that contract).
- * - `And`/`Or` keep their short-circuit contract (`evaluateShortCircuit`,
- *   `library/logic.ts`): operands are evaluated left to right and the walk
- *   stops at the first decider (`False` for `And`, `True` for `Or`), so an
- *   operand a decided one guards is never evaluated. When no operand decides,
- *   the result is the error of the first operand that failed or whose value is
- *   not a boolean. A survivor that is still symbolic (a relation with a free variable) keeps
- *   the whole connective inert; a collection-shaped survivor hands the
- *   connective to its ordinary element-wise evaluation. `Nand`, `Nor` and
- *   `Implies` are the same walk through their `And`/`Or` spelling, and `Not`
- *   negates the value of its operand.
- * - Anything else evaluates as before.
- *
- * `numericApproximation` is the numeric request of the `If`/`Which` that
- * holds the condition. It is forwarded to every evaluation of the walk, so
- * that the condition is decided as the same condition is decided at the top
- * level under `.N()`. This matters in the body of a user function under
- * `.N()`: a parameter is bound to the float of the argument, and only a
- * function that jumps (a comparison, `Floor`) evaluated with the numeric
- * request reads the exact argument again (`exactRealValueOf`,
- * `constraint-subject.ts`). Evaluated exactly, `x < 25` for
- * `x := (25! − 1)/24!` read the float `25` and was `False`.
+ * `numericApproximation` is the numeric request of the `If`/`Which`, so that the
+ * condition is decided as the same condition is decided at the top level under
+ * `.N()`: a comparison or a `Floor` with the numeric request reads an exact
+ * operand exactly near a jump, and approximates the other operands.
  */
 function evaluateCondition(
   cond: Expression,
   numericApproximation?: boolean
 ): Expression {
-  const c = cond.canonical;
-  const ce = c.engine;
-  const options = numericApproximation
-    ? { numericApproximation: true }
-    : undefined;
-  if (!isFunction(c)) return twoValued(c.evaluate(options));
-  const op = c.operator;
-
-  if (BRANCH_RELATIONS.has(op)) {
-    // A chain of three or more operands is evaluated as the relation
-    // evaluates it (`evaluateChainForCondition`): left to right, and an
-    // operand after a pair that is `False` is not evaluated (no effect, no
-    // error, no random draw), so `If(Less(x, 0.5, Random()), 1, 2)` at
-    // `x = 5` takes the second arm with no draw.
-    const record = recordOperands(c.ops, numericApproximation);
-    const chain = evaluateChainForCondition(
-      ce,
-      op,
-      c.ops,
-      numericApproximation,
-      record
-    );
-    if (chain !== undefined && !Array.isArray(chain)) return twoValued(chain);
-    const ops: Expression[] = [];
-    if (chain !== undefined) ops.push(...chain);
-    else {
-      const endPending = recordPendingValues(ce, ops);
-      try {
-        for (const [i, x] of c.ops.entries()) {
-          record?.before(i);
-          const v = x.evaluate(options);
-          record?.after(i, v);
-          ops.push(v);
-          // An error operand decides the relation (it propagates); the
-          // remaining operands are not demanded.
-          if (errorValue(v) !== undefined) break;
-        }
-      } finally {
-        endPending?.();
-      }
-    }
-    // Under the numeric request, the relation decides a near tie from its
-    // operands AS WRITTEN: it evaluates them again exactly (a pure
-    // expression, the recorded argument of a parameter) or compares an
-    // exact constant such as `π` by its exact form
-    // (`exactPairAtNearTie`, `relational-operator.ts`). The float of an
-    // operand has lost that information: the float of `(25! − 1)/24!` is
-    // `25`, and `25 < 25` is `False`. So an operand whose value is a float
-    // is given to the relation as written when it can change the result:
-    // its float is at a near tie with the value of an adjacent operand
-    // (`isNearTiePair`), or on the other side of a bound of an adjacent
-    // symbol with no value than the operand (`roundingCrossesBound`), or it
-    // is an exact constant expression, whose float can be wrong by much more
-    // than the tolerance when its terms cancel (`√(10⁶⁰ + 10⁴⁰) − 10³⁰`). The
-    // relation then evaluates it again. Two conditions keep this safe:
-    // - Every operand of the relation must be pure (`isTransitivelyPure`).
-    //   An operand with an effect is not run twice, and it can change what
-    //   another operand as written reads: with `x := 0.5` and `r()` that
-    //   assigns `x = 10` and returns 1, `x < r()` must compare `0.5 < 1`,
-    //   not `10 < 1`. The operands of the record (`recordOperands()`) have
-    //   the value that `x` had, and the number that `r()` gave.
-    // - Far from a tie, the values already computed are compared. An
-    //   operand is then evaluated once only: in a recursive function such
-    //   as `g(n) := If(n < 1, 0, If(g(n − 1) > 5, 1, 2))`, a second
-    //   evaluation of `g(n − 1)` at each level can make the cost
-    //   exponential.
-    // In an exact evaluation, an operand that reads a parameter bound to
-    // the float of its argument is given as written in the same way
-    // (`readsRoundedParameter`): a statement of a recursive body runs
-    // exactly under `.N()`, and the relation then re-reads the recorded
-    // argument near the tie, as `Floor(x)` in the same body does. With
-    // `x` bound to the float `30` of `30 − 1/31!`, `x < 30` was `False`.
-    let relationOps = ops;
-    const written = record?.operands ?? c.ops;
-    if (record !== undefined && numericApproximation) {
-      const cells = comparisonBesideWrittenList(ce, op, ops, written);
-      if (cells !== undefined) return twoValued(cells);
-    }
-    if (
-      ops.length === c.nops &&
-      (numericApproximation ||
-        written.some((x, i) => readsRoundedParameter(x, ops[i]))) &&
-      written.every((x) => isTransitivelyPure(x))
-    ) {
-      const isNearJump = (v: Expression, i: number, j: number) =>
-        isNumber(ops[j])
-          ? isNearTiePair(v, ops[j], written[i], written[j])
-          : roundingCrossesBound(ops[j], written[i], v);
-      // The value of an operand can be rounded to an integer, which reads as
-      // an exact number: `tanh(100)` is `1` (`mayBeRounded()`).
-      //
-      // The relation must not repeat the numeric evaluation of an operand near
-      // a tie: in two functions that call each other, each level would double
-      // the work of the level below. So under `.N()` it gets the number, which
-      // records the operand (`exactComparisonOperands()`), and evaluates the
-      // operand exactly at most once. In an exact evaluation, the operand is
-      // evaluated again only when its exact value can be read.
-      let recorded: ReadonlyArray<Expression> | undefined;
-      relationOps = ops.map((v, i) => {
-        if (!isNumber(v)) {
-          // The relation compares the exact value in place of a sign that can
-          // come from a rounding.
-          const besideZero = [ops[i - 1], ops[i + 1]].some((x) => x?.isSame(0));
-          return besideZero
-            ? (exactOperandOfRoundedSign(written[i], v) ?? v)
-            : v;
-        }
-        if (isExactConstantExpression(written[i])) return written[i];
-        const neighbors = [i - 1, i + 1].filter(
-          (j) => j >= 0 && j < ops.length && isNearJump(v, i, j)
-        );
-        if (neighbors.length === 0) return v;
-        if (!isInexactRealNumber(v) && !mayBeRounded(written[i], v)) return v;
-        if (neighbors.some((j) => !isNumber(ops[j]))) return written[i];
-        if (numericApproximation) {
-          recorded ??= exactComparisonOperands(ops, written);
-          return recorded[i];
-        }
-        return exactSourceOf(written[i]) === undefined ? v : written[i];
-      });
-    }
-    const value = ce.function(op, relationOps).evaluate(options);
-    return twoValued(value);
-  }
-
-  if (
-    op === 'And' ||
-    op === 'Or' ||
-    ((op === 'Nand' || op === 'Nor') && c.nops >= 1) ||
-    (op === 'Implies' && c.nops === 2)
-  )
-    return evaluateConnective(c, op, c.ops, numericApproximation);
-  if (op === 'Not' && c.nops === 1)
-    return negateCondition(evaluateCondition(c.op1, numericApproximation));
-
-  return twoValued(c.evaluate(options));
-}
-
-/** True when `x` is a finite real number literal that is not exact (a
- *  float). */
-function isInexactRealNumber(x: Expression): boolean {
-  return isNumber(x) && !x.isExact && !x.isComplex && x.isFinite === true;
-}
-
-/** `Not` of an evaluated condition. An error is kept as it is. */
-function negateCondition(inner: Expression): Expression {
-  if (errorValue(inner) !== undefined) return inner;
-  return inner.engine.function('Not', [inner]).evaluate();
-}
-
-/**
- * The short-circuiting walk of the connective of a branch condition — see
- * `evaluateCondition`. `node` is the connective, `name` its operator and `ops`
- * its operands. `Nand` is walked as `And` and `Nor` as `Or`, and the result is
- * negated. `Implies(p, q)` is walked as `Or(Not(p), q)`.
- * `numericApproximation` is the numeric request of the walk (see
- * `evaluateCondition`).
- */
-function evaluateConnective(
-  node: Expression,
-  name: 'And' | 'Or' | 'Nand' | 'Nor' | 'Implies',
-  ops: ReadonlyArray<Expression>,
-  numericApproximation?: boolean
-): Expression {
-  const ce = node.engine;
-  const op = name === 'And' || name === 'Nand' ? 'And' : 'Or';
-  const decider = op === 'And' ? 'False' : 'True';
-  const result = (r: Expression) =>
-    name === 'Nand' || name === 'Nor' ? negateCondition(r) : r;
-  // An operand of collection shape makes the connective element-wise: a
-  // scalar decider (an absent operand read as `False`) must not collapse
-  // the list, as in the ordinary connective (`evaluateShortCircuit()` in
-  // `library/logic.ts`): `If(And([True, False], Missing), 1, 0)` is
-  // `[0, 0]`. The type of an operand can be a list when its value is one
-  // boolean (`x == c` for two lists, `mayCompareWholeCollections()`), so the
-  // value settles an operand that was evaluated, and the type settles the
-  // operands after it: in `x == c && g()`, a `False` comparison ends the walk
-  // and `g()` is not called.
-  let lastList = -1;
-  ops.forEach((x, i) => {
-    if (isCollectionShaped(x)) lastList = i;
-  });
-  let listSurvivor = false;
-  let decided = false;
-  // The values of the operands as written, and the operands of `op`: they
-  // differ for the first operand of `Implies`, which is negated.
-  const values: Expression[] = [];
-  const survivors: Expression[] = [];
-  // The first failed operand. As in the ordinary connective
-  // (`evaluateShortCircuit()` in `library/logic.ts`), a failed operand does
-  // not end the walk: a later operand that decides the result (an absent
-  // operand read as `False` for `And`) wins, so `If(And(1, Missing), 5, 7)`
-  // is `7`, as `And(1, Missing)` is `False`. The error is returned only when
-  // no later operand decides. An operand after a deciding one is not
-  // evaluated, so `If(And(False, <error>), 5, 7)` is `7`.
-  let failed: Expression | undefined = undefined;
-  // The error of the first operand whose value is not a boolean, when no
-  // operand before it failed. It names the connective as written, so that the
-  // error is the one of the ordinary connective. Beside a list the operand is
-  // refused in the cells instead, by the element-wise evaluation.
-  let refused: Expression | undefined = undefined;
-  const endValues = recordPendingValues(ce, values);
-  const endSurvivors = recordPendingValues(ce, survivors);
-  try {
-    for (let i = 0; i < ops.length; i++) {
-      const value = evaluateCondition(ops[i], numericApproximation);
-      // An assignment that this operand made can decide an earlier one.
-      if (
-        endSurvivors !== undefined &&
-        !listSurvivor &&
-        i >= lastList &&
-        survivors.some((r) => sym(r) === decider)
-      )
-        return result(ce.symbol(decider));
-      if (errorValue(value) !== undefined) {
-        if (listSurvivor || i <= lastList) return refused ?? value;
-        failed ??= value;
-        continue;
-      }
-      values.push(value);
-      const refusal = nonBooleanOperandError(value, name, i);
-      if (refusal !== undefined) {
-        if (failed === undefined) refused ??= refusal;
-        continue;
-      }
-      if (isCollectionShaped(value)) {
-        listSurvivor = true;
-        continue;
-      }
-      const r = name === 'Implies' && i === 0 ? negateCondition(value) : value;
-      survivors.push(r);
-      if (sym(r) === decider) decided = true;
-      if (decided && !listSurvivor && i >= lastList)
-        return result(ce.symbol(decider));
-    }
-  } finally {
-    endValues?.();
-    endSurvivors?.();
-  }
-  if (failed) return refused ?? failed;
-  // A collection-shaped value: the element-wise contract of the connective as
-  // written, over the evaluated values. The call is bound to the definition of
-  // `node`, also where the program shadows its name.
-  if (listSurvivor)
-    return withCallableBinding(node, () => ce.function(name, values)).evaluate(
-      numericApproximation ? { numericApproximation: true } : undefined
-    );
-  if (refused) return refused;
-  // A symbolic survivor keeps the connective inert.
-  if (survivors.some((r) => sym(r) !== 'True' && sym(r) !== 'False'))
-    return result(ce.function(op, survivors));
-  // Every survivor is the non-deciding value (`True` for `And`, `False`
-  // for `Or`).
-  return result(ce.symbol(op === 'And' ? 'True' : 'False'));
+  let c = cond.canonical;
+  // A condition that holds an error stays as written in the selection. The
+  // call is made canonical here, so that its operator runs and an operand that
+  // decides wins over the error: `And(False, <error>)` is `False`.
+  if (isFunction(c) && c.operator !== 'Error' && !c.isCanonical)
+    c = c.engine.function(c.operator, c.ops);
+  const value = c.evaluate(
+    numericApproximation ? { numericApproximation: true } : undefined
+  );
+  return sym(value) === 'Missing' ? value.engine.False : value;
 }
 
 /**
@@ -3179,35 +2824,14 @@ function listConditionOfAction(
 }
 
 /**
- * The canonical form of an `If`/`Which` condition: the condition itself, or
- * an `incompatible-type` error operand when its static type PROVES it is
- * not a boolean.
+ * Check an If or Which condition at boxing. A known invalid condition,
+ * such as the number 3, becomes an error operand. Keep an unresolved
+ * symbol or comparison because it can still become a boolean.
  *
- * A condition that is a number, a string, or a symbol declared with a type
- * disjoint from `boolean` (`If(10, a, b)`, `Which("banana", 1, True, 2)`,
- * `If(n, a, b)` for `n: integer`) can never select a branch, so the mistake
- * is reported at boxing, exactly as a wrong-typed argument to `Sin` is: the
- * condition becomes `Error(incompatible-type, boolean, <type>)`, which the
- * evaluate handlers then propagate as the condition's error, because the
- * condition is a demanded operand (`docs/ERROR-MODEL.md` §3 "Propagation").
- *
- * Everything that is NOT proven non-boolean is left alone, because it may
- * still resolve: a symbol of unknown type (an undeclared `Tru` is a free
- * variable that may be assigned later), a relation with free variables, a
- * `missing`-admitting type (an absent condition is a catchable runtime
- * error, not a boxing error), and a collection or possibly-collection type
- * whose cells could be condition values (a flat list of booleans selects
- * element-wise, `docs/BROADCAST-MODEL.md` §"The rule").
- *
- * The element-wise carrier is narrow — an indexed or broadcastable
- * collection whose cells are `True`/`False`/`Missing` (`conditionCells`) —
- * so a collection type is exempt only when its cell type could overlap
- * `boolean | missing`. A tuple (a point binds whole and never selects), a
- * set, a dictionary or a record, a string (its cells are characters), and an
- * indexed collection with provably non-boolean cells (`list<number>`,
- * `range`, `number | list<number>`) are refused like a scalar. A type that
- * is only a collection and is not an ordered collection of booleans
- * (`FLAT_MASK_TYPE`) is refused with that type as the expected type.
+ * Scalar Missing counts as false. A list condition must be a finite,
+ * flat list of booleans. A literal such as [True, Missing] fails that
+ * check. If the type leaves the rank open, check the actual cells when
+ * the condition is evaluated.
  */
 function conditionOperand(ce: ComputeEngine, cond: Expression): Expression {
   const t = cond.type;
@@ -3243,12 +2867,8 @@ function conditionOperand(ce: ComputeEngine, cond: Expression): Expression {
       provablyDisjoint(cell, 'missing')
     )
       return refuse();
-    // A condition that is a collection is a flat list of booleans, and
-    // nothing else (selection rule of 2026-11-02, `docs/BROADCAST-MODEL.md`).
-    // A collection type that cannot be one is refused
-    // (`isNeverFlatMaskType()`), except the type of a comparison that is one
-    // boolean when a parameter receives a collection
-    // (`mayCompareWholeCollections()`): `x == [[1, 2], [3, 4]]`.
+    // A comparison such as x == [[1, 2], [3, 4]] can compare two whole
+    // collections and produce one boolean when x receives a collection.
     if (
       isSubtype(type, COLLECTION_SHAPE_TYPE) &&
       isNeverFlatMaskType(type) &&
@@ -3500,21 +3120,10 @@ type MaskCell = 'True' | 'False' | MaskList;
 type MaskList = { value: Expression; cells: MaskCell[] };
 
 /**
- * The materialized cells of a condition that activates the ELEMENT-WISE
- * selection path, or `undefined` when it does not.
- *
- * The gate (§3 of `docs/BROADCAST-MODEL.md`) is
- * deliberately narrow: an indexed collection (never a `Set`, never a tuple —
- * tuples are points, not lists) of statically known finite length whose cells
- * are ALL condition values (`True`, `False` or `Missing`; an
- * absent cell reads as `False`) or themselves such
- * collections. A nested mask is read here so that the selection can refuse
- * it (`evaluateElementwiseSelection()`): a condition is a boolean or a flat
- * list of booleans. A collection with a symbolic or non-boolean cell at any depth, or
- * one whose length is not yet known, does not activate it — the conditional
- * then keeps its existing behavior (inert, or the spell-check throw), so every
- * symbolic `Which` PRODUCER (Solve validity guards, the conditional-value
- * adopters) keeps round-tripping unreduced.
+ * Read a finite condition into cells, or return `undefined` when the
+ * length or a cell is undecided. Preserve nested lists so the caller
+ * can report an invalid mask. An absent cell encountered during
+ * evaluation counts as false.
  */
 function conditionCells(condition: Expression): MaskList | undefined {
   if (!isBroadcastableCollection(condition)) return undefined;
@@ -3530,8 +3139,6 @@ function conditionCells(condition: Expression): MaskList | undefined {
       cells.push(s);
       continue;
     }
-    // An absent cell is read as `False`: the logic is two-valued (user
-    // decision 2026-11-02, two-valued comparisons).
     if (isAbsentSymbol(cell)) {
       cells.push('False');
       continue;
@@ -3544,41 +3151,17 @@ function conditionCells(condition: Expression): MaskList | undefined {
 }
 
 /**
- * Element-wise conditional selection: `np.select` semantics, ruled 2026-07-27
- * (`docs/BROADCAST-MODEL.md`).
+ * Select the first true clause at each position. Scalar conditions apply
+ * everywhere. All list conditions and selected list arms must agree in
+ * length. Reuse the caller's first mask and materialize each later mask
+ * once. See `docs/BROADCAST-MODEL.md`, “Selection”.
  *
- * `clauses[0]`'s condition has already been evaluated and materialized by the
- * caller (that is what activated the gate) and arrives as `first`; it is never
- * drained twice. Per position `j` the selected clause is the first whose
- * condition is `True` at `j`; a scalar `True`/`False` condition lifts to every
- * position (R1). Arms are evaluated at most once, WHOLE, and only when
- * selection reaches them (R2); a list-valued arm is then indexed at `j`, a
- * scalar arm lifts. All list-valued participants — conditions and selected
- * arms — must share one length, checked with the same
- * `broadcastLengthMismatch` as `Add` (R3). A position no clause matches is
- * `NaN` for a number, a point whose coordinates are `NaN` for a point, and
- * `Missing` for any other value (R4, `noMatchCell`); a position whose condition cell is `Missing` is the same
- * catchable "condition is absent" error the scalar form produces (R4′).
+ * Decide which arms are needed before evaluating any of them. Evaluate
+ * each selected arm once as a whole, even if several positions use it.
+ * This keeps effects in clause order and skips unreachable arms.
  *
- * A condition is a boolean or a flat list of booleans. A condition whose
- * value is a list with a list cell (`M < 3` over a matrix `M`, or
- * `[[True], [False, True]]`) is the `incompatible-type` error, so the result
- * is always a flat `List`.
- *
- * The zip is EAGER — conditions are materialized once into plain arrays and
- * the selection is computed in a JS loop — never a stack of lazy broadcast
- * `Map`s. Each cell of a lazy broadcast `Map` is a function application: on a
- * minified production bundle, draining `n = 3` over 900 elements costs about
- * 3 µs per element, and the whole selection `Which(n = 3, 1, n = 2, S, True,
- * 0)` about 5.4 µs per element, which is close to the cost of draining its
- * two conditions. The loop itself adds little; most of the cost is the
- * computation of the cells of each condition, once.
- * (Measured 2026-11-07 at commit 3105a22eac761583374d0006b2bf9031f7ba9ba7.)
- *
- * Returns `undefined` when the expression must stay inert. `evaluatedArms`,
- * when given, then holds the value of each arm that was evaluated, at the index
- * of its clause in `clauses`: a caller puts these values in the held node, so
- * that an effect of an arm does not run again when the held node is evaluated.
+ * Return `undefined` if the selection must stay symbolic. The caller can
+ * reuse `evaluatedArms` by clause index to avoid repeating effects.
  */
 function evaluateElementwiseSelection(
   ce: ComputeEngine,
@@ -3615,8 +3198,6 @@ function evaluateElementwiseSelection(
               : undefined
           );
     const s = sym(c);
-    // An absent condition (`Missing`) is read as `False`: the
-    // logic is two-valued (user decision 2026-11-02).
     if (s === 'False' || s === 'Missing') continue;
     if (s === 'True') {
       selectors.push('True');
@@ -3719,14 +3300,9 @@ function evaluateElementwiseSelection(
     values[k] = cells;
   }
 
-  // 4/ Assemble the result. A list arm gives its element at the position,
-  // a scalar arm gives itself (it lifts). A position that no clause selects
-  // holds the absence marker of the type of that position (`noMatchCell`):
-  // `NaN` when every arm puts a number there, a `NaN` point when every arm
-  // puts a point there, `Missing` otherwise, as a restriction masks a cell
-  // by the type of its value. `noMatchArmTypes`, when given, replaces the
-  // types of the arms of `clauses`: a `Which` whose first mask comes after
-  // a scalar clause passes the types of all its reachable arms.
+  // 4/ A scalar arm supplies the same value at every selected position.
+  // When the first mask follows scalar clauses, Which supplies the types
+  // of all reachable arms so unmatched positions keep the right marker.
   const armTypes = noMatchArmTypes ?? clauses.map(({ arm }) => arm.type.type);
   let noMatch: Expression | undefined;
   const result = selection.map((k, j) => {
@@ -4174,18 +3750,10 @@ function possiblyElementwiseResultType(
 }
 
 /**
- * The value of a position that no clause of an element-wise selection
- * selects, given the types of all the arms of the selection: the
- * `unmatchedCell()` of the type of the position, `NaN` when every arm puts
- * a number there, a point whose coordinates are `NaN` when every arm puts a
- * point there, and `Missing` otherwise (a boolean, a value that is not
- * provably numeric). A list arm puts its element there, a scalar or a point
- * arm puts itself (`armElementType`). This is the rule a restriction applies
- * to a cell it masks, so `Which([1, 5] < 3, (1, 2))` and
- * `If([1, 5] < 3, (1, 2))` are both `[(1, 2), (NaN, NaN)]`, and
- * `Which([1, 5] < 3, 7)` and `If([1, 5] < 3, 7)` are both `[7, NaN]`
- * (selection rule of 2026-11-02, `docs/BROADCAST-MODEL.md`). The rule reads the types of the arms and not
- * their values: an arm that no position reaches is not evaluated.
+ * Choose the marker from the arm types. Inspecting the values would
+ * evaluate arms that no position selects. For example, both Which and
+ * If give [(1, 2), (NaN, NaN)] for the mask [True, False] and point
+ * (1, 2) with no default.
  */
 function noMatchCell(ce: ComputeEngine, arms: ReadonlyArray<Type>): Expression {
   return unmatchedCell(ce, noMatchPositionType(arms));
@@ -4366,27 +3934,10 @@ function evaluateIf(
   // The numeric request of the `If` is forwarded to the condition and to the
   // selected branch, so that a function that jumps in them (`Floor`, a
   // comparison) reads an exact operand exactly, as it does at the top level.
-  // In the body of a user function under `.N()`, a parameter is bound to the
-  // float of the argument, and only such a function evaluated with the
-  // numeric request reads the exact argument again (`exactRealValueOf`,
-  // `constraint-subject.ts`).
   const armOptions = options.numericApproximation
     ? { numericApproximation: true }
     : undefined;
-  const evaluatedOnce = evaluateCondition(cond, options.numericApproximation);
-  // A held conjunction in a restriction is evaluated once more, before the
-  // verdict checks below, which keeps one copy of each condition: the
-  // restriction of a group of restricted terms is `If(And(c, c), …)`
-  // (`x\{c\} − x\{c\}`), and its held form is `If(c, …)`. A conjunction
-  // that this step decides (`And(C, Not(C))` is `False`) then takes the
-  // route of a condition that was decided from the start.
-  const evaluated =
-    ops.length === 2 &&
-    ifTrue !== undefined &&
-    !isStatementArm(ifTrue) &&
-    isFunction(evaluatedOnce, 'And')
-      ? evaluatedOnce.evaluate(armOptions)
-      : evaluatedOnce;
+  const evaluated = evaluateCondition(cond, options.numericApproximation);
   // The condition is the one operand `If` ALWAYS demands, so an error
   // in it propagates — the dual obligation of the demanded-operands
   // rule (`docs/ERROR-MODEL.md` §3), which this handler owns because a
@@ -4467,27 +4018,10 @@ function evaluateIf(
         ...ops.slice(1).map((x, k) => evaluatedArms[k] ?? x),
       ]);
   }
-  // With pure arms, every other condition leaves the `If` UNEVALUATED. That covers an
-  // undecided boolean — a relation with free variables (`x = 4` stays
-  // symbolic under evaluate()), a symbol with no value — and equally a
-  // condition that is not a boolean at all (the number 10, a misspelled
-  // symbol, a list of numbers). An undecidable conditional is a symbolic
-  // expression, not a program defect: it may become decidable once its
-  // variables are bound, and a host exception thrown from here escapes
-  // past every caller that only asked for a value. (User ruling
-  // 2026-08-31, shared with `evaluateWhich` so the two cannot diverge.)
-  //
-  // The node is rebuilt around the EVALUATED condition (the held arms
-  // untouched): `If` is `lazy`, and a lazy handler that returns
-  // `undefined` hands the framework the ORIGINAL node, discarding the
-  // condition's evaluation — `If(C = U[1], …)` kept `U[1]` where its
-  // condition had already read `10`, and inside a big operator's loop
-  // the condition kept the INDEX symbol rather than the value the loop
-  // had assigned (see `evaluateBigOpTerm`, `library/utils.ts`). The
-  // `isSame` guard keeps this a fixpoint: an unchanged condition returns
-  // `undefined` as before, so the rebuilt node evaluates to itself.
-  // With two arms that are lists of one length, the held `If` is a list of
-  // `If`s, one for each position (see `distributeOverListArms`).
+  // Keep the arms of an undecided If unevaluated. Rebuild only when the
+  // condition changed so a loop index retains the value read during this
+  // iteration. With a scalar guard and two equal-length list arms, each
+  // position can hold its own conditional.
   if (
     ifTrue !== undefined &&
     ifFalse !== undefined &&
@@ -4555,46 +4089,22 @@ function distributeOverListArms(
 }
 
 /**
- * The value of the restriction `expr\{c\}`, the single-branch `If(c, expr)`
- * whose arm is a value, for a condition `c` that is already evaluated and
- * that is not an error, not `True` and not `False` (`evaluateIf()` answers
- * these; an absent condition is read as `False` there).
- * A restriction that cannot be decided now is held, spelled `If(c, e)`.
+ * Evaluate a single-branch If after `evaluateIf` has handled errors and
+ * decided scalar conditions.
  *
- * - A finite collection of conditions (a mask) restricts element by element.
- *   A mask with a list of conditions in it (`M < 0` over a matrix `M`) is
- *   the `incompatible-type` error (`evaluateElementwiseSelection()`): a
- *   condition is a boolean or a flat list of booleans. A flat mask zips a
- *   collection value with the mask, to the shorter of the two lengths, and restricts a scalar value whole at each position. A cell
- *   whose condition is `True` is the element, a cell whose condition is
- *   `False` is its absent value (`maskedValue`: `NaN` for a number,
- *   `Missing` otherwise), and any other cell is the held `If(c_i, elem_i)`.
- *   A tuple and a string are one value each and are never zipped. A carrier
- *   whose static type is ordered (`isOrderedCarrierType`) is zipped whatever
- *   its length, and only the first `k` elements are read
- *   (`orderedCarrierPrefix`), so an infinite carrier is never materialized
- *   (user decision 2026-09-29): `If([True, False], Range(1, ∞))` is
- *   `[1, NaN]`. When the elements of the carrier cannot be read (a valueless
- *   symbol declared `list<number>`, `Range(1, n)`), or a finite carrier has
- *   elements that cannot be computed (`QuotientRing(Integers, 5)`), the
- *   whole restriction is held.
- * - A condition that evaluates to `Missing` has no value, and gives the
- *   absent value of `expr`.
- * - Any other condition is undecided, and the restriction is held. Over a
- *   collection value that is not a tuple or a string, the collection is
- *   evaluated, and the held `If(c, L)` presents as the collection of its
- *   restricted cells (`restrictionCollectionHandlers()`, Tycho item 66). The
- *   cells are not copied into a `List` of `If`s (user decision 2026-09-25): a
- *   copy forgot that its cells came from one restriction. A condition that
- *   is collection-typed but has no value yet (a valueless `B:
- *   list<boolean>`) is a mask that cannot be read yet, and the collection is
- *   not evaluated (Tycho item 221). A collection whose value is not a finite
- *   collection (an error, an infinite range) is held as it was written.
+ * A flat mask pairs positions up to the shorter length. For an ordered
+ * collection, read only the prefix the mask can select. For example,
+ * `If([True, False], Range(1, ∞))` gives `[1, NaN]`. A scalar or point
+ * supplies the whole value at each position. Keep undecided cells as
+ * conditionals and hold the restriction if the elements are unavailable.
  *
- * `deferArm` is for the asynchronous route. When it is given, the collection
- * under an undecided condition is not evaluated here: `deferArm` receives
- * the function that gives the held restriction from the value of `expr`, and
- * the caller awaits that value.
+ * An unresolved mask leaves its arm unevaluated. For an undecided scalar
+ * condition, a finite collection can expose its cells through
+ * `restrictionCollectionHandlers`. Keep one If around the collection so
+ * a later false condition can mask the entire list to Missing.
+ *
+ * On the asynchronous path, `deferArm` lets the caller await the arm
+ * before constructing the held restriction.
  */
 function evaluateRestriction(
   ce: ComputeEngine,
@@ -4835,29 +4345,17 @@ function evaluateWhich(
     // The guard is evaluated with the numeric request of the `Which`, as the
     // selected arm is (see `evaluateIf`).
     const evaluated = evaluateCondition(args[i], options.numericApproximation);
-    // A guard `Which` reaches is DEMANDED, so an error in it propagates —
-    // the same obligation `If` discharges for its condition (see the comment
-    // there): a lazy operator owns propagation for what it demands, and an
-    // error left to reach the typo throw below would escape as a host
-    // exception rather than as a value.
+    // Propagate a condition's error as soon as Which reaches that clause.
     const condError = errorValue(evaluated);
     if (condError !== undefined) return condError;
     const cond = sym(evaluated);
     if (cond === 'True') {
-      // A selected clause with no arm has no value to answer: `Missing`, the
-      // position-preserving absent datum (no-selection ruling 2026-08-27).
       if (!args[i + 1]) return options.engine.Missing;
       return args[i + 1].evaluate(selectedArmOptions(options));
     } else if (cond !== 'False') {
-      // An absent guard (`Missing`) never reaches this point:
-      // `evaluateCondition` reads it as `False`, and the next clause is
-      // tried (`Which(Missing, 1, True, 2)` is `2`).
-      // A LIST-VALUED condition selects element-wise (§3 of
-      // `docs/BROADCAST-MODEL.md`). Every earlier
-      // clause fell through (its condition was a scalar `False`),
-      // so it can never select and the remaining clauses carry the whole
-      // selection. An arm of those clauses with an action needs a boolean
-      // condition: a list is then an error (`listConditionOfAction`).
+      // Earlier scalar conditions evaluated to false, including Missing.
+      // Only the remaining clauses participate in element-wise selection.
+      // An arm with an action requires a scalar condition.
       const actionError = listConditionOfAction(
         options.engine,
         evaluated,
@@ -4917,32 +4415,13 @@ function evaluateWhich(
         }
         if (sym(args[k]) === 'True') break;
       }
-      // With pure arms, every other condition leaves the WHOLE `Which` unevaluated: an
-      // undecided boolean (`x = 4` with a free `x`, which stays symbolic under
-      // evaluate()), and equally a condition that is not a boolean at all (a
-      // number, a misspelled symbol, a list of numbers). Picking a later
-      // branch would be wrong once the condition becomes decidable, and an
-      // undecidable conditional is a symbolic expression rather than a program
-      // defect — never a host exception. (User ruling 2026-08-31, shared with
-      // the `If` handler so the two cannot diverge.)
+      // Keep the evaluated guard and leave the arms untouched. A later
+      // clause cannot win until this guard is known to be false.
       //
-      // Rebuilt around the EVALUATED condition, arms and later clauses
-      // untouched — same reason as `If`: `Which` is `lazy`, and returning
-      // `undefined` would hand back the ORIGINAL node with the condition's
-      // evaluation discarded (`Which(C = U[1], …)` kept `U[1]` where the
-      // condition had read `10`; in a big-op loop it kept the index symbol
-      // in place of the assigned value). The earlier clauses (already decided
-      // `False`) are carried over AS WRITTEN: the held node stays
-      // a faithful copy of the original conditional, so nothing is lost if the
-      // undecided condition later resolves. Fixpoint-guarded with `isSame`.
-      //
-      // When the `Which` has a default clause (a literal `True` condition)
-      // and every arm up to and including it is a list of one length, the
-      // held `Which` is a list of `Which`s, one for each position
-      // (`distributeOverListArms`). The clauses after the default clause
-      // are never read, so they are dropped. Without a default clause the
-      // `Which` is held whole: when no condition holds its value is
-      // `Missing`, and a list of `Missing` cells is not that value.
+      // With scalar guards, equal-length list arms and a default, each
+      // position can hold its own Which. Without a default, no match gives
+      // one Missing for the entire expression. Distributing would instead
+      // give a list of missing cells.
       if (isScalarGuard(evaluated)) {
         let dflt = -1;
         for (let k = i + 2; k < args.length - 1; k += 2)
@@ -4988,8 +4467,7 @@ function evaluateWhich(
     i += 2;
   }
 
-  // No clause selected: `Missing`, the position-preserving absent datum
-  // (no-selection ruling 2026-08-27, shared with the else-less `If`).
+  // A scalar Which with no match returns Missing regardless of arm type.
   return options.engine.Missing;
 }
 
@@ -6221,8 +5699,7 @@ function canonicalSequence(
     : undefined;
   // The binding that the initializer of a declaration of the program reads
   // for its own name: the binding of an earlier program that the
-  // declaration replaces, in the scope of the program or, in the static
-  // check, in the scope that the check stands for (`standInDeclared()`).
+  // declaration replaces. The static check reads it from its parent.
   const initializerOuters = program
     ? new Map<string, BoxedDefinition>()
     : undefined;
@@ -6414,6 +5891,7 @@ function canonicalSequence(
   const refused = new Map<Expression, Expression>();
   const accepted = new Set<string>();
   const acceptedFunctions = new Set<string>();
+  const hostFunctions = new Set<string>();
   const acceptedDeclarations = new Set<string>();
   const pairedSignatures = new Set<string>();
   const firstDeclarations = new Map<string, Expression>();
@@ -6654,65 +6132,6 @@ function canonicalSequence(
   // qualified name.
   // The value definitions of the variables that this program declares.
   const programVariables: object[] = [];
-  // The variables of an earlier program that this program declares again
-  // with a type known only once its `Declare` is canonicalized.
-  const rederiveAfterDeclare = new Set<string>();
-  // The variables of an earlier program that the static check of this
-  // program declares again (`standInDeclared()`).
-  const standInNames = new Set<string>();
-  // Derive again the user functions that read `names`, variables that this
-  // program declares again (`rederiveReadersOfRedeclared()`). The static
-  // check of the program declares them in a scope that stands for the scope
-  // of the run (`isStandInScope()`), and puts them in place of the earlier
-  // bindings of the parent (`standInDeclared()`): the functions there are
-  // derived again.
-  const rederiveRedeclared = (scope: Scope, names: string[]): void => {
-    if (!program) return;
-    const own: string[] = [];
-    const standIns: string[] = [];
-    for (const name of names) {
-      if (functions.has(name)) continue;
-      if (previousBindings!.has(name)) own.push(name);
-      else if (standInNames.has(name)) standIns.push(name);
-    }
-    if (own.length > 0) rederiveReadersOfRedeclared(ce, own, scope);
-    if (standIns.length > 0 && scope.parent)
-      rederiveReadersOfRedeclared(ce, standIns, scope.parent);
-  };
-  // The static check of a program declares `name` in a scope that stands
-  // for the scope of the run (`isStandInScope()`). When the parent binds
-  // `name`, the declaration `hoisted` takes the place of that binding for
-  // the rest of the check, as it does in the run: a function literal of an
-  // earlier program that reads `name` (`let g = (n) => x`) is typed with
-  // the new binding when a statement calls it. The initializer of the
-  // declaration still reads the earlier binding (`let x = x + 1`). The
-  // restore point of the check puts the earlier binding back
-  // (`beforeScopeWrite()`). An earlier constant stays: a literal that reads
-  // it keeps its value in the run.
-  const standInDeclared = (
-    scope: Scope,
-    name: string,
-    hoisted: BoxedDefinition
-  ): void => {
-    const parent = scope.parent;
-    if (!program || !parent || functions.has(name) || !isStandInScope(scope))
-      return;
-    const earlier = parent.bindings.get(name);
-    if (earlier === undefined || earlier === hoisted) return;
-    if (isValueDef(earlier) && earlier.value.isConstant) return;
-    initializerOuters!.set(name, detachedDefinition(earlier));
-    standInNames.add(name);
-    const isView = isImportView(parent, name);
-    beforeScopeWrite(ce, parent, name);
-    parent.bindings.set(name, hoisted);
-    if (!isView) noteReplacedFunction(ce, earlier, parent, name, hoisted);
-    noteScopeDeclaration(parent);
-    ce._noteStateEvent({
-      kind: 'declare',
-      callable: false,
-      shadowsCallable: isOperatorDef(earlier),
-    });
-  };
   const hoistDeclared = (scope: Scope, name: string): void => {
     if (UNBINDABLE_NAMES.has(name)) return;
     const existing = scope.bindings.get(name);
@@ -6748,13 +6167,14 @@ function canonicalSequence(
       }
       return;
     }
-    // An import view holds the binding record of the module, whose own calls
-    // read it: they must not follow a declaration of this scope.
-    const replaced =
-      program && !isImportView(scope, name) ? existing : undefined;
     if (program && existing !== undefined) {
       previousBindings!.set(name, existing);
-      initializerOuters!.set(name, detachedDefinition(existing));
+      initializerOuters!.set(
+        name,
+        programBindings.has(existing)
+          ? keptDefinition(existing)
+          : detachedDefinition(existing)
+      );
       noteReplacedVariable(ce);
     }
     // A view left by an earlier program is replaced as any binding of an
@@ -6787,9 +6207,7 @@ function canonicalSequence(
       : declare();
     if (program && existing !== undefined && existing !== hoisted)
       notePrecedingDefinition(hoisted, existing);
-    if (replaced !== undefined && replaced !== hoisted)
-      noteReplacedFunction(ce, replaced, scope, name, hoisted);
-    standInDeclared(scope, name, hoisted);
+    if (program) programBindings.add(hoisted);
     // A block local, not a free symbol: see `_blockLocal`.
     if (isValueDef(hoisted)) {
       hoisted.value._blockLocal = !program || !functions.has(name);
@@ -6843,27 +6261,36 @@ function canonicalSequence(
     }
   };
   if (scope) {
+    if (program)
+      for (const name of accepted) noteProgramName(ce, name);
     for (const name of hoistedNames)
       if (program || !scope.bindings.has(name)) hoistDeclared(scope, name);
-    // A variable of an earlier program declared again: a user function that
-    // reads it gets the result type of the new binding
-    // (`rederiveReadersOfRedeclared()`). A binding hoisted with no type (the
-    // initializer is not a closed literal) is typed when its `Declare` is
-    // canonicalized, and the functions are derived again then (below).
-    if (program) {
-      const typed: string[] = [];
-      for (const name of hoistedNames) {
-        const hoisted = scope.bindings.get(name);
-        if (
-          hoisted !== undefined &&
-          isValueDef(hoisted) &&
-          hoisted.value.type.isUnknown
-        )
-          rederiveAfterDeclare.add(name);
-        else typed.push(name);
+    // Give each family a fresh target before canonicalizing any caller.
+    // A paired signature already reserved its target in this program.
+    if (program)
+      for (const name of functions) {
+        if (pairedSignatures.has(name)) continue;
+        // Rebuilding a prepared Program (e.g. subs) has already installed
+        // its canonical clauses. Its calls are bound to that installation.
+        const statement = firstDeclarations.get(name);
+        if (statement && typedStatement(statement).isCanonical) continue;
+        const prior = scope.bindings.get(name);
+        if (!prior) continue;
+        if (!programBindings.has(prior)) {
+          hostFunctions.add(name);
+          continue;
+        }
+        previousBindings!.set(name, prior);
+        keptDefinition(prior);
+        beforeScopeWrite(ce, scope, name);
+        scope.bindings.delete(name);
+        noteScopeDeclaration(scope);
+        ce._noteStateEvent({
+          kind: 'declare',
+          callable: false,
+          shadowsCallable: isOperatorDef(prior),
+        });
       }
-      rederiveRedeclared(scope, typed);
-    }
     // A function statement of a block (`localFunctionName()`) makes a
     // local, as a `Declare` does: a variable whose type is the signature
     // that the statement writes (`writtenSignatureOf()`) and whose value, in
@@ -7089,6 +6516,19 @@ function canonicalSequence(
         noteFunctionHolder(statement);
         if (
           program &&
+          isFunction(statement, 'DefineFunction') &&
+          isSymbol(statement.op1)
+        ) {
+          const name = statement.op1.symbol;
+          const binding = scope?.bindings.get(name);
+          if (binding !== undefined && !hostFunctions.has(name))
+            programBindings.add(binding);
+          const prior = previousBindings!.get(name);
+          if (prior && !pairedSignatures.has(name))
+            noteProgramDeclarationPrevious(statement.op1, new Map([[name, prior]]));
+        }
+        if (
+          program &&
           (isFunction(statement, 'Declare') || isFunction(statement, 'Assign'))
         ) {
           const names = isFunction(statement.op1, 'Tuple')
@@ -7102,11 +6542,6 @@ function canonicalSequence(
             if (binding !== undefined) writes.set(name, binding);
           }
           PROGRAM_WRITES.set(statement, writes);
-          if (isFunction(statement, 'Declare') && scope !== undefined)
-            rederiveRedeclared(
-              scope,
-              names.filter((name) => rederiveAfterDeclare.delete(name))
-            );
           if (isFunction(statement, 'Declare')) {
             PROGRAM_WRITES.set(statement.op1, writes);
             noteProgramDeclarationPrevious(
@@ -7610,24 +7045,14 @@ export function useBeforeDeclarationCheck(
   ): ReturnType<typeof findUse> => {
     if (!isFunction(e)) return undefined;
     const op = e.ops[j];
-    // A bound of a clause in the flat spelling (`Sum(k, k, 1, k)`) reads the
-    // enclosing binding of the index (`flatBoundIndexAt()`).
-    const flat =
-      clauses === undefined ? undefined : flatBoundIndexAt(e, j, clauses);
-    if (flat !== undefined && scope.has(flat) && !outer.has(flat))
-      return findUse(op, limit, new Set([...scope].filter((n) => n !== flat)));
-    const own =
-      clauses === undefined ? undefined : ownIndexClauseAt(e, j, clauses);
-    if (own === undefined || !isFunction(op)) return findUse(op, limit, scope);
-    for (const [k, part] of op.ops.entries()) {
-      const found = findUse(
-        part,
-        limit,
-        clauseOperandShadow(outer, scope, own, k) ?? scope
-      );
-      if (found !== undefined) return found;
-    }
-    return undefined;
+    const parts = outsidePartsAt(e, j, clauses);
+    if (parts === undefined) return findUse(op, limit, scope);
+    let found: ReturnType<typeof findUse>;
+    someOperandPart(op, parts, outer, scope, (part, s) => {
+      found = findUse(part, limit, s ?? scope);
+      return found !== undefined;
+    });
+    return found;
   };
 
   const none: ReadonlySet<string> = new Set();
@@ -8629,6 +8054,8 @@ function nonCollectionDomainError(
     if (type === 'unknown' || type === 'any' || type === 'value')
       return undefined;
     if (holdsInferredSymbol(domain)) return undefined;
+    // A local that holds `2v`, with `v` a parameter with no declared type
+    if (isMappedNumberApplication(domain)) return undefined;
     if (!provablyDisjoint(type, COLLECTION_SHAPE_TYPE)) return undefined;
   } else if (admissionOf(domain, COLLECTION_SHAPE_TYPE) !== 'refute')
     return undefined;
@@ -8771,11 +8198,11 @@ interface LoopState {
  */
 function* parallelPassValues(
   ce: ComputeEngine,
-  values: Iterable<Expression>
+  collection: Expression
 ): Generator<Expression> {
   const enclosing = ce._randomFrame;
   const elements: Expression[] = [];
-  for (const value of values) {
+  for (const value of collection.each()) {
     elements.push(value);
     if (elements.length > ce.iterationLimit)
       throw new CancellationError({ cause: 'iteration-limit-exceeded' });
@@ -8900,12 +8327,11 @@ function* runLoop(
   awaitBody?: (body: Expression) => PromiseLike<Expression>
 ): Generator<Expression> {
   body ??= ce.Nothing;
-  // A parallel loop with an empty body still walks its domain and consumes
-  // its index of the random frame (`parallelPassValues()`), as the compiled
-  // code does, so the draws after the loop are the same.
-  if (sym(body) === 'Nothing' && parallel !== true) return ce.Nothing;
-
+  // A bare Nothing body has no work after the first successful binding.
+  // A parallel loop still consumes its random frame and visits every pass.
+  const noWork = sym(body) === 'Nothing' && parallel !== true;
   if (elements.length === 0) {
+    if (noWork) return ce.Nothing;
     // Bare infinite imperative loop.
     // The guard of a `while` is marked while this loop runs, and only then.
     // The `finally` runs when the loop ends, returns or throws, and when the
@@ -8972,7 +8398,8 @@ function* runLoop(
       state.value = result;
       return;
     }
-    // Any other result (including Continue) simply continues.
+    if (noWork) state.stopped = true;
+    // Any other body continues, including one that gave Continue.
   });
 
   // A domain that evaluates to an error value (a local read before it has a
@@ -9860,6 +9287,10 @@ function comprehensionCount(expr: Expression): number | undefined {
       comprehensionIsFinite(expr) === true
     )
       return comprehensionCountFromElements(expr);
+    // Counting the ranges separately would run a bound once even when
+    // the walk reaches its clause zero times or several times.
+    if (clauses.some((c) => isFunction(c, 'Element') && effectfulRange(c.op2)))
+      return undefined;
   }
   if (comprehensionIsDependent(clauses))
     return comprehensionEnumeratedCount(expr);
@@ -9912,7 +9343,7 @@ function independentDomainsAreEnumerable(
     const domain = clause.ops[1];
     if (domain === undefined) return false;
     const dependent = bound.length > 0 && domain.has(bound);
-    if (!dependent && domain.isEnumerableCollection !== true) return false;
+    if (!dependent && clauseEnumerable(domain) !== true) return false;
     const idx = clause.ops[0];
     if (idx && isSymbol(idx) && idx.symbol !== 'Nothing')
       bound.push(idx.symbol);
@@ -10068,6 +9499,7 @@ function comprehensionIsFinite(expr: Expression): boolean | undefined {
           finite = true;
           valuesFinite = shape.valuesFinite;
         } else if (
+          domain.operator !== 'Range' &&
           domain.isLazyCollection &&
           domain.isFiniteCollection === true
         ) {
@@ -10207,9 +9639,10 @@ function dependentDomainShape(
  * `bound`, given that the indices of `finiteValued` hold finite real
  * numbers. `x` is built with `Add`, `Subtract`, `Negate`, `Multiply`, `Abs`,
  * `Floor`, `Ceil`, `Round`, `Min`, `Max` and `Power` with a nonnegative
- * integer exponent from such indices and from parts that read no index, are
- * transitively pure and evaluate to a finite real number. A division is not
- * accepted: `1/i` is infinite for `i = 0`.
+ * integer exponent from such indices and from parts that read no index.
+ * Those parts must evaluate purely to a finite real or have a finite real
+ * result type when evaluating them would run effects. A division of
+ * indices is not accepted: `1/i` is infinite for `i = 0`.
  */
 function isFiniteForFiniteIndices(
   x: Expression,
@@ -10217,7 +9650,7 @@ function isFiniteForFiniteIndices(
   finiteValued: ReadonlySet<string>
 ): boolean {
   if (!x.has([...bound])) {
-    if (!isTransitivelyPure(x)) return false;
+    if (!isTransitivelyPure(x)) return isSubtype(x.type.type, 'real');
     const v = x.evaluate();
     return isNumber(v) && isSubtype(v.type.type, 'real');
   }
@@ -10249,6 +9682,22 @@ function isFiniteForFiniteIndices(
   )
     return false;
   return x.ops.every((op) => isFiniteForFiniteIndices(op, bound, finiteValued));
+}
+
+function effectfulRange(x: Expression): boolean {
+  return x.operator === 'Range' && !isTransitivelyPure(x);
+}
+
+/** Range handlers read their bounds. Only the clause walk may run effects.
+ * A numeric upper bound permits iteration but may be infinite. */
+function clauseEnumerable(domain: Expression): boolean | undefined {
+  if (isFunction(domain) && effectfulRange(domain))
+    return domain.ops.every((x, i) =>
+      isSubtype(x.type.type, i === 1 ? 'number' : 'real')
+    )
+      ? true
+      : undefined;
+  return domain.isEnumerableCollection;
 }
 
 /**
@@ -10301,12 +9750,12 @@ function comprehensionIsEnumerable(expr: Expression): boolean | undefined {
     const coll = clause.ops[1];
     if (coll === undefined) return undefined;
 
-    if (bound.length > 0 && coll.has(bound)) {
+    if (bound.length > 0 && coll.has(bound) && !effectfulRange(coll)) {
       // Dependent domain: unjudgeable, but a LATER clause cannot rescue an
       // earlier `false`, so keep scanning rather than bailing out.
       unknown = true;
     } else {
-      let e = coll.isEnumerableCollection;
+      let e = clauseEnumerable(coll);
       // A domain whose operands were put in as written (the value of a
       // parameter in `0..length(state) - 1`) is read from its value, as
       // `comprehensionIsFinite()` reads it, when its evaluation runs no user
@@ -10642,6 +10091,53 @@ function countUndecided(
   state.undecided = 0;
 }
 
+/**
+ * Measure one synchronous pull at a time. The body can itself read a
+ * collection or suspend between pulls. As in a listing, a Filter omits an
+ * undecided element with a warning. A gap in the walk stops the loop before
+ * the element after the gap can reach the body.
+ */
+function* checkedLoopValues(
+  ce: ComputeEngine,
+  state: LoopState,
+  values: Generator<Expression>
+): Generator<Expression> {
+  try {
+    while (true) {
+      const step = withUndecidedElements(() => {
+        const before = incompleteWalkCount();
+        const next = values.next();
+        if (!missedElementsSince(before)) return next;
+        state.stopped = true;
+        state.domainError =
+          (failedWalkErrorSince(before) as Expression | undefined) ??
+          ce.error('unresolved-loop-domain');
+        return undefined;
+      });
+      if (!step || step.done) return;
+      yield step.value;
+    }
+  } finally {
+    values.return(undefined);
+  }
+}
+
+function unresolvedDomain(
+  ce: ComputeEngine,
+  state: LoopState,
+  index: number
+): void {
+  if (state.loop === true) {
+    // Stop here so a later value of an outer index cannot run the body.
+    state.domainError = ce.error('unresolved-loop-domain');
+    state.stopped = true;
+    return;
+  }
+  state.unresolvedDomain = true;
+  if (state.domainWalk === 'first') state.stopped = true;
+  else if (index > 0) countUndecided(ce, state, index - 1);
+}
+
 function* runNested(
   body: Expression,
   elements: ReadonlyArray<Expression>,
@@ -10735,10 +10231,10 @@ function* runNested(
     return;
   }
   if (!collection?.isCollection) {
-    // Not a collection — nothing to iterate.
-    state.unresolvedDomain = true;
-    if (state.domainWalk === 'first') state.stopped = true;
-    else if (index > 0) countUndecided(ce, state, index - 1);
+    // An explicit absence such as Missing still runs zero iterations.
+    if (state.loop === true && collection && isAbsentScalarSymbol(collection))
+      return;
+    unresolvedDomain(ce, state, index);
     return;
   }
   (state.domains ??= [])[index] = collection;
@@ -10773,11 +10269,14 @@ function* runNested(
     index > 0 ? earlierIndexValues(ce, elements.slice(0, index)) : undefined;
   const earlierNames = earlierValues ? Object.keys(earlierValues) : [];
   const loopScope = ce.context.lexicalScope;
-  for (const element of passes
-    ? parallelPassValues(ce, collection.each())
+  const values = passes
+    ? parallelPassValues(ce, collection)
     : state.loop === true
       ? loopValues(ce, collection)
-      : collection.each()) {
+      : undefined;
+  for (const element of values && state.loop
+    ? checkedLoopValues(ce, state, values)
+    : (values ?? collection.each())) {
     walked = true;
     let value = element;
     if (earlierValues !== undefined && element.has(earlierNames)) {
@@ -10872,6 +10371,10 @@ function* runNested(
     if (state.countsEmpty === true && state.count === before)
       countIteration(ce, state, false);
   }
+  if (state.stopped || walked) return;
+  // A loop has checked each pull. A complete walk of an enumerable domain
+  // proves emptiness even if it has no count, as for Rest of a TakeWhile.
+  if (state.loop === true && collection.isEnumerableCollection === true) return;
   // A walk that gives no element proves that the domain is empty only when
   // the domain is known to be empty (a count of 0, an empty literal). Other
   // domains with no element are not resolved: `Range(1, n)` with `n` unknown
@@ -10885,7 +10388,6 @@ function* runNested(
   // and a callback that changes a variable runs a second time
   // (`[i for i in filter(1..3, keep)]` with `keep` that counts its calls).
   if (
-    !walked &&
     !(
       isLazyCallbackView(collection) &&
       collection.isEnumerableCollection === true &&
@@ -10894,8 +10396,6 @@ function* runNested(
     collection.isEmptyCollection !== true &&
     collection.count !== 0
   ) {
-    state.unresolvedDomain = true;
-    if (state.domainWalk === 'first') state.stopped = true;
-    else if (index > 0) countUndecided(ce, state, index - 1);
+    unresolvedDomain(ce, state, index);
   }
 }

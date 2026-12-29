@@ -239,6 +239,10 @@ once, or an issue file.
 One line each: the target, the program, the compiled value, the
 interpreter's value. A line is removed when the case declines or is fixed.
 
+- the compiled fold of `Reduce` that `N()` runs at machine precision (crafted):
+  `N(Reduce([1, 2], (a, b) => a + b * 10^(-20), 1))` is the exact integer 1, and it
+  must be the float 1: the fold tests that its seed and its elements are integers,
+  and not that its body keeps them integers.
 - structured Epsil program (`compileEpsil(source, { structured: true })`)
   (crafted): `print(quantity(4, "m")^0.5)` prints `quantity(2, sqrt(m))`, and
   the interpreter prints `quantity(2, m^0.5)`: the program holds the exponents
@@ -252,43 +256,6 @@ interpreter's value. A line is removed when the case declines or is fixed.
 - structured Epsil program (crafted): a sum of two units of the same scale has
   the unit of the first term: `print(1 kg*m/s^2 + 1 N)` prints `2 kg⋅m/s^2`, and
   the interpreter, which orders the terms, prints `2 N`.
-- structured Epsil program (plausible): with `let xs = listFrom(1..110)`,
-  `print(xs - mean(xs))` prints all 110 elements, and the interpreter prints
-  only the ends, because an element of the result is an exact fraction or root
-  and the program holds doubles. The same applies to `xs / 3`, `sin(xs)` and
-  `sqrt(xs)`, and to `v / mean(v)` in a function that receives `xs`.
-  `print(listFrom(xs - mean(xs)))` prints every element in both.
-- structured Epsil program (crafted): with `let xs = listFrom(1..110)`,
-  `print(xs * (0.5 + 1i) / 2)`, a list of complex numbers divided by an integer,
-  prints every element, and the interpreter prints only the two ends. The same
-  applies to `abs(zs)`, with `zs` a list of more than 100 complex numbers.
-- structured Epsil program (crafted): with a list `xs` of more than 100 decimal
-  numbers, `print(log(xs, b))` with `let b = 3`, and `print(xs^b)` with
-  `let b = 1/3`, print every element, and the interpreter prints only the two
-  ends: the program does not know the value of `b`. The same applies to
-  `function f(v, k) { v^k }` that receives two lists. The opposite difference
-  exists for `print(b^xs)` with `let b = e`. `print(log(xs, 3))` and
-  `print(e^xs)` agree.
-- structured Epsil program (crafted): with `function show(xs) { print(xs) }`,
-  `show` prints every element of a list, and the interpreter prints only the two
-  ends, for the result of a function `app(f, x) { f(x) }` that the program calls
-  both with `abs` and with a function of its own; of `app(abs, app(abs, 1..110))`;
-  of `12 |> mk(3)` with `function mk(m) { n => map(k => k + m, 1..n) }`; and of
-  `let y = mk(3)(12)` when `mk` assigns `m`. The opposite difference exists for
-  `let y = 1..110 |> abs(_) |> abs`. `show(listFrom(…))` prints every element in
-  both.
-- structured Epsil program (crafted): with
-  `let y = 11..14 |> map(n => map(k => k + 1, map(k => k + 2, 1..14)))` and
-  `let z = y[2]`, `print(z)` prints every element, and the interpreter prints
-  only the two ends. The rows do not use the parameter `n`.
-- structured Epsil program (crafted): with `function f(z) { let a = z * 1; print(a) }`,
-  `f(1..110)` prints every element, and the interpreter, where `z * 1` is `z`,
-  prints only the two ends. The opposite difference exists for
-  `let q = xs * 1 % 7`, and for `let q = xs / 2 % 7`, where the elements of
-  `xs / 2` are exact fractions, with `xs` a list of more than 100 integers:
-  `print(q)` prints only the two ends, and the interpreter prints every element.
-- structured Epsil program (crafted): `print(["\u{7}"])` prints the escape
-  `\u0007`, and the interpreter prints the character.
 - structured Epsil program (crafted): `print(regExp("a"))` prints
   `{"source":"a","flags":"u"}`, and the interpreter prints `RegExp("a")`.
 - structured Epsil program (plausible?): `groupBy([1, 2], x => x / 4)` has the
@@ -299,16 +266,18 @@ interpreter's value. A line is removed when the case declines or is fixed.
   the group of the empty string `"NaN"`, and the interpreter names it
   `"Missing"`: a read out of range gives `NaN`. `x => first(x)` gives the
   interpreter's name.
-- structured Epsil program (crafted): `groupBy(["1", "b"], x => [numberFrom(x)])`
-  throws the error of `numberFrom("b")`, and the interpreter writes the error in
-  the text of the key.
+- structured Epsil program (crafted): `arrayFrom([numberFrom("bad"), 2], "any")`
+  is an array that holds the error, and the interpreter gives the error.
+- structured Epsil program (plausible?): `print(set("b", 2, "a"))` prints
+  `Set("b", 2, "a")`, and the interpreter puts the number first:
+  `Set(2, "b", "a")`.
 - structured Epsil program (crafted): `append("ab", numberFrom("bad"))` puts the
   error in the list, where the interpreter gives the error.
-- structured Epsil program (crafted): `print(append(append(s, "c"), "d"))` with a
-  string `s` of 12 letters prints every element, and the interpreter prints the
-  first five, `...` and the last five. The same applies to
-  `join(join(s, ["c"]), ["d"])`, and to `append(s, "c")` in a function whose
-  parameter `s` has no type. The value is the same.
+- structured Epsil program (crafted): a program that gives as its result an
+  object that holds a character, and a function that reads the character: the
+  function reads a string after the program ends. With
+  `let q = Q(c: "ab"[1])` and the result `[q, () => join(q.c, "x")]`, a call of
+  the function by the host gives `"ax"`, and `["a","x"]` inside the program.
 - structured Epsil program (crafted): `join("ab", set("x"))` gives the list
   `["a","b",Set("x")]`, and the interpreter gives a set of the three characters.
 - structured Epsil program (crafted): a pattern that repeats a name matches two
@@ -809,12 +778,6 @@ interpreter's value. A line is removed when the case declines or is fixed.
   `Comprehension(2k, Element(k, Range(1, k)))`, whose index shadows a name
   that its own range reads, gives `[2, 4, 6]` at `k = 3`; the interpreter
   leaves the form unevaluated.
-- `javascript` (crafted), `D: list<real>`:
-  `WithRandomSeed(1, Tuple(Length(Map(Function(Random(), z), D)), Random()))`
-  at `D = [1, 2, 3]` gives `[3, 0.4613875814927787]`; the interpreter gives
-  `(3, 0.9834569781146947)`. Its `Map` is a lazy view and `Length` draws
-  nothing, where the compiled `Map` builds every element. The result carries
-  the warning `seeded-draw-order`. An inline comprehension of draws declines.
 - `javascript` (crafted: the host changes a setting after the compilation),
   `hostSum` a function of the host: the code passes `hostSum(1..6)` a `List`
   when `ce.maxCollectionSize` was at least 6 at the compilation; the
@@ -1383,6 +1346,15 @@ await code.runAsync({ n: 100000 }, { onLoop: (r) => console.log(r) });
 ```
 
 ## The scope a compilation reads
+
+IR lowering declines a mathematical letter left in a factored polynomial.
+Reading a program input by spelling would give the letter a value without
+an explicit request. Evaluate the polynomial in the intended scope first.
+
+The Epsil rewrite machine can carry the boxed polynomial. It records
+the explicit variables of two-argument `Factor` calls. At `Evaluate` it
+supplies lexical reads for those names to the same arithmetic walk as
+the interpreter. Only a mathematical occurrence invokes a read.
 
 A compilation reads each name from the scope the expression was boxed in,
 as its evaluation does (`docs/SCOPING-MODEL.md`). It does not read the scope
@@ -2584,18 +2556,33 @@ representations, guards, or numeric lanes decline with a structured
 diagnostic. They never emit code that gives a wrong finite value or a wrong
 shape for a program with inputs of their declared types.
 
-A structured Epsil program computes the elements of a `map`, a `filter` or a
-comprehension at once. The interpreter computes them when they are read: after
-the other operands of a list or a call, and never when nothing reads them.
-`checkViewEffects()` (`src/epsil/machine-view-effects.ts`) declines the program
-when that difference can change a result: an element changes a variable or an
-object, prints, or draws a seeded random number, and something else reads or
-changes the same state in the meantime. With `t` a function that counts its
-calls, `[map(t, [1, 2]), t(9)]` declines, and
-`[listFrom(map(t, [1, 2])), t(9)]` compiles.
+For console output, `Print` shows the first 100 positions of each list
+and adds `...` when there are more (user decision 2026-12-26). This applies
+to nested lists and ranges whether the interpreter stores a view or a list.
+The structured program formats its arrays directly. The prefix does not
+limit evaluation, change dictionary keys or shorten the returned value.
+An explicit infinite range requiring an array declines before execution.
+A bounded stream consumer such as `take(1..oo, 3)` can still compile.
 
+A structured Epsil program and the interpreter both finish each [bounded
+collection with effects](COLLECTIONS-MODEL.md#evaluation-of-collection-values)
+before the next operand. With `t` a
+function returning its call count from one, `[map(t, [1, 2]), t(9)]` gives
+`[[1, 2], 3]`. Discarding the map still makes both calls. A callback
+that only reads a mutable value may still run later in the interpreter.
+`checkViewEffects()` (`src/epsil/machine-view-effects.ts`) declines where
+another operand can change what it reads, as in
+`[map(k => k + n, [1, 2]), t(9)]` when `n` is the counter. The check
+applies to each producer separately. A completed inner map does not
+settle the reads of an outer callback. If different calls can provide
+different callbacks for the same parameter, the effect of one callback
+does not establish that every callback runs immediately. The compiler
+keeps the interference check in both cases.
+
+Both paths evaluate the generator argument of `tabulate` once. A closure
+created there keeps its state across all cells, in row order.
 The interpreter evaluates an expression that gives the function of a `map`, a
-`filter`, a `scan`, a `flatMap`, a `tabulate`, a `takeWhile`, a `dropWhile`, a
+`filter`, a `scan`, a `flatMap`, a `takeWhile`, a `dropWhile`, a
 `reduce`, a `fold`, a `maxBy`, a `minBy`, an `any` or an `all` again for each
 element, and the compiled program would evaluate it once. `checkViewEffects()`
 declines when the number of evaluations can change a result: the evaluation
@@ -2608,13 +2595,17 @@ With `function acc() { let s = 0; k => do { s = s + k; s } }`,
 `[1, 2]`. After `let g = acc()`, `map(g, [1, 2])` compiles too, and gives
 `[1, 3]` in both.
 
-For a call, for `print`, or for a comparison, the interpreter does not list a
-view longer than `ce.maxCollectionSize` (10,000 by default). If computing the
-elements has an effect, the compiler needs an upper bound on the length. For
-example,
-`print(map(t, linspace(0, 1, 10001)))` declines, as does
-`print(map(t, 1..k))` when the program changes `k`. To run the callback
-for every element, write `print(listFrom(map(t, 1..k)))`.
+Automatic capture is limited by `ce.maxCollectionSize` (10,000 by default).
+An effectful map known to exceed that limit fails in the interpreter before
+the callback runs. The structured compiler declines such programs, including
+`print(map(t, linspace(0, 1, 10001)))`. Unknown bounds still call for a
+decline when the compiler cannot establish the same effects.
+
+In a structured Epsil program, a parameter with no declared type can receive a
+matrix. Both the interpreter and the structured program retain the written
+factor order and grouping until commutation is justified. The operands of
+each product decide its meaning independently of other expressions in
+the program. See [Broadcasting](BROADCAST-MODEL.md).
 
 In a structured Epsil program, a statement whose value is an error ends the
 body of its function, as in the interpreter: the compiled function returns the
@@ -5033,29 +5024,14 @@ definition later does not change an artifact that is already compiled. The
 public `compile()` keeps no cache: each call compiles again and reads the
 current definitions.
 
-A call through a variable of a program is compiled with the function that the
-interpreter calls, also when a later program declared the variable again
-(CE-4225). After `let f = (x: real) => x + 1` and
-`function g(u: real) { f(u) }`, a later `let f = (x: real) => x + 100` makes a
-new definition, and the call in `g` stays bound to the first one. For the time
-of one compilation, the first definition holds the function of the new one
-(`withCurrentCallees()`, `compilation/replaced-callees.ts`), so the call is
-compiled as after the assignment `f = (x: real) => x + 100`. The compilation
-declines when the new definition is not one function (`let f = 3`, a function of
-several clauses), or has another declared type than the first
-(`let f: (real) -> real = …` after a `let f` with no annotation): the types of
-an annotated variable are not in its function literal. A constant that holds a
-function is kept (`docs/SCOPING-MODEL.md`).
-
-After a `function` definition of `f`, a later `let` or `const` of `f` needs no
-such step: a call boxed with the first definition has the new one
-(`currentDefinition()`, `boxed-expression/binders.ts`), and is compiled with it.
-The compilation declines when the operands of the call were put in order for
-the first definition and the new one needs others (another default, named
-arguments in another order): with `function f(x: real, k: real = 2) { x * k }`
-and `function g(u: real) { f(u) }`, a later `let f = (x: real) => x + 100`
-declines `g(t)`. The same holds after a second `function` definition. Define
-`g` again to compile it.
+A later program can declare a fresh binding with the same name. The
+compiler follows the binding of the callee captured by the original
+program, including its parameter order, defaults and overloads. For
+example, after `let f = (x: real) => x + 1` and
+`function g(u: real) { f(u) }`, a later `let f = (x: real) => x + 100`
+leaves `g` calling the original function. Assignment to the original
+mutable binding affects subsequent evaluations and compilations.
+See [Scoping](SCOPING-MODEL.md).
 
 A recursive or mutually recursive user function compiles to real recursion on
 the JavaScript target, with no depth guard: a runaway recursion throws a
@@ -5765,10 +5741,10 @@ Each call in the code evaluates the call in the engine, as the interpreter
 evaluates it, at each evaluation and in the order of the program: two equal
 calls are two calls, a call in a `Sum` is made at each pass, and a call
 with constant arguments is made when the code runs, not when it is
-compiled. One exception: a `Map` builds every element, so a call in its
-callback is made for each element, also where the interpreter's lazy `Map`
-reads fewer positions (`First`, `At`, `Length` of the `Map`; "Known
-limitations"). The value is read on the lane of the static type of the
+compiled. A bounded effectful `Map` completes even when its consumer reads
+only the length or first element. Preserve source and operand order, including
+the active seed frame (see [Collections](COLLECTIONS-MODEL.md)).
+The value is read on the lane of the static type of the
 call: a machine number (an exact value such as `Sqrt(3)` is read as its
 number; NaN for a value that is not a real number, and for a call that
 `evaluate` leaves unevaluated, which is not evaluated again), a boolean (a

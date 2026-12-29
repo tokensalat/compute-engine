@@ -10,6 +10,7 @@ import {
   MAX_SIZE_EAGER_COLLECTION,
   isTuple,
   isTupleShapedType,
+  isListCoordinateTupleType,
   isTupleWithListCoordinate,
   typeCouldBeCollection,
   typeCouldBeNumericCollection,
@@ -34,11 +35,13 @@ import {
   functionLiteralBody,
   functionLiteralDeclaredSignature,
   functionLiteralParameterType,
+  isFunctionLiteralParameter,
   optionalParameterTarget,
   restParameterSignatureTail,
   signatureArgumentsOfSlots,
 } from './function-literal.js';
 import {
+  couldMatch,
   couldMatchNonEmpty,
   isSubtype,
   nonEmptyQuestionArms,
@@ -90,7 +93,9 @@ import {
   carrierKindTypeNames,
   groupOneHookOf,
   kindTypeNamesWithHook,
-  type GroupOneHook,
+  kindsAdmittedBy,
+  numericOperandRule,
+  type NumericOperator,
 } from './kind-admission.js';
 import {
   diagnoseNoMatch,
@@ -329,27 +334,30 @@ function isNumericWithoutKinds(t: Type, depth: number): boolean {
 }
 
 /**
- * True when `checkNumericArgs` refuses every operand of type `t`, read from
- * the type alone: a type derivation from operand descriptors
- * (`deriveApplicationType()`) then types the application `error`, as the
- * boxed application is typed. The branches follow those of
- * `checkNumericArgs` that a type can decide:
+ * Whether an arithmetic operator refuses every operand of type `t`. This is the
+ * one decision on a type for the operand of a boxed call (`checkNumericArgs`)
+ * and for a call typed from the types of its operands
+ * (`deriveApplicationType()`):
  *
  * - `error`, `unknown`, `any` and a number type are admitted;
- * - with `admittedKinds`, a kind value (with numbers only beside it);
+ * - with `admittedKinds`, a kind value (with numbers only beside it), also as a
+ *   cell or beside an absence (`residue | missing`);
  * - a collection whose cells are provably not numbers is refused
- *   (`list<string>`);
- * - a type with an absence arm is refused only when the rest of it is
- *   provably not a number, a numeric collection or a numeric tuple
- *   (`string | missing`);
- * - a type that could be a numeric collection or a numeric tuple is
- *   admitted, and so is a type that overlaps `number`
- *   (`integer | string`, `value`);
- * - every other type is refused (`string`, `boolean`, a function type).
+ *   (`list<string>`, `list<string | missing>`): `Ln(["a", "b"])` is an invalid
+ *   call, as `Ln("a")` is, and not a call that fails in each cell. This test
+ *   comes before the absence, which would admit `list<string | missing>`;
+ * - a type with an absence is refused only when the rest of it is provably not
+ *   a number, a numeric collection or a numeric tuple (`string | missing`). The
+ *   absence itself is admitted: the evaluation gives `NaN` for it;
+ * - a type that could be a numeric collection or a numeric tuple is admitted,
+ *   and so is a type that overlaps `number` (`integer | string`, `value`): the
+ *   evaluation refuses a value that is not a number;
+ * - every other type is refused (`string`, `boolean`, a function type, a nominal
+ *   type).
  *
- * The refusals of `checkNumericArgs` that read the operand expression (the
- * elements of a list literal of unknown element type) are not decided here,
- * so this answer is `false` for them.
+ * What a type does not tell is decided by `checkNumericArgs` only: a tuple for
+ * an operator that takes no point (see `tupleOperandRefused()`), and the cells
+ * of a list literal whose element type is not known.
  */
 export function numericOperandTypeRefused(
   t: Type,
@@ -375,7 +383,7 @@ export function numericOperandTypeRefused(
   }
   if (typeCouldBeNumericCollection(t) || typeCouldBeNumericTuple(t))
     return false;
-  return provablyDisjoint(t, 'number');
+  return !couldMatch(t, 'number');
 }
 
 /**
@@ -1183,6 +1191,33 @@ export function isMappedNumberParameter(expr: Expression): boolean {
 }
 
 /**
+ * True when `expr` is a parameter with no declared type of a function literal
+ * that is already boxed, and its uses gave it a number type. The record that
+ * `isMappedNumberParameter()` reads exists only while the literal is boxed.
+ * The evaluation of the body boxes parts of it again (the callback of a `Map`
+ * in the callback of another one), and must not refuse there what the boxing
+ * of the literal admitted: the value of the argument decides.
+ */
+function isBoxedNumberParameter(expr: Expression): boolean {
+  return (
+    isInferredNumberParameter(expr) &&
+    expr.engine._parameterRecord(expr.valueDefinition!) === undefined
+  );
+}
+
+/** True when `expr` is a parameter of a function literal with no declared type
+ * whose uses gave it a number type. */
+function isInferredNumberParameter(expr: Expression): boolean {
+  if (!isSymbol(expr)) return false;
+  const def = expr.valueDefinition;
+  return (
+    def?.inferredType === true &&
+    isFunctionLiteralParameter(def) &&
+    isSubtype(expr.type.type, 'number')
+  );
+}
+
+/**
  * True when `expr` is an application typed as a number only by the scalar
  * reading of a parameter with no declared type: an application of an
  * operator that maps over a collection (`Add`, `Negate`, `Sin`), with an
@@ -1208,7 +1243,9 @@ function carriesMappedNumber(expr: Expression, seen: Set<Expression>): boolean {
   const t = expr.type.type;
   if (t === 'never' || !isSubtype(t, 'number')) return false;
   const maps = (x: Expression): boolean =>
-    isMappedNumberParameter(x) || carriesMappedNumber(x, seen);
+    isMappedNumberParameter(x) ||
+    isBoxedNumberParameter(x) ||
+    carriesMappedNumber(x, seen);
   if (isSymbol(expr)) {
     const initializer = expr.valueDefinition?._mappedNumberInitializer;
     if (initializer === undefined || seen.has(initializer)) return false;
@@ -1259,7 +1296,8 @@ export function isUntypedAtCollectionSlot(
  * at a slot that requires a collection (`slot`) or where `Join` wraps one
  * value in a list. The argument check admits such an operand
  * provisionally, and the evaluation decides from the value (CE-2195). A
- * free name that only such operators typed (`z` after `2z`) is one too.
+ * free name that only such operators typed (`z` after `2z`) is one too, and
+ * so is a local with no declared type whose initializer is one.
  *
  * Such an operator gives a list for a list, never a set, so the slot must
  * accept a list of numbers. A slot with a matrix arm (`hasMatrixArm()`)
@@ -1269,18 +1307,105 @@ export function isUntypedAtCollectionSlot(
  */
 export function mapsOverUntypedOperand(
   expr: Expression,
-  slot: Type = 'collection'
+  slot: Type = 'collection',
+  seen: Set<Expression> = new Set()
 ): boolean {
   if (!typeCouldBeNumericCollection(slot)) return false;
   if (!isSubtype(LIST_OF_INTEGERS, slot) || hasMatrixArm(slot)) return false;
   if (isMappedNumberFreeName(expr)) return true;
+  if (isSymbol(expr)) {
+    // `seen` as in `carriesMappedNumber()`.
+    const initializer = expr.valueDefinition?._mappedNumberInitializer;
+    if (initializer === undefined || seen.has(initializer)) return false;
+    seen.add(initializer);
+    return mapsOverUntypedOperand(initializer, slot, seen);
+  }
   if (!isFunction(expr) || !expr.isValid) return false;
   if (expr.operatorDefinition?._mapsEveryOperand !== true) return false;
   const t = expr.type.type;
   if (t === 'never' || !isSubtype(t, 'number')) return false;
   return expr.ops.some(
-    (x) => isUntypedAtCollectionSlot(x, slot) || mapsOverUntypedOperand(x, slot)
+    (x) =>
+      isUntypedAtCollectionSlot(x, slot) ||
+      mapsOverUntypedOperand(x, slot, seen)
   );
+}
+
+/**
+ * True when `expr` is typed as a tuple, but its value can be a list of points
+ * because it is computed from an operand with no type yet: `n - (1, 2)` with
+ * `n` untyped is typed as one point, and its value is a list of points when
+ * `n` holds one. The twin of `mapsOverUntypedOperand()` for a point.
+ *
+ * The computation is an operator that maps over a collection, or a call of a
+ * user function with no declared result whose body is one. An `If`, a `Which`, a
+ * `Block` and a local with no declared type carry the value of such a
+ * computation. A `Tuple` literal is one point whatever its operands are.
+ */
+export function mapsPointOverUntypedOperand(expr: Expression): boolean {
+  return (
+    isTupleOrTupleUnionShapedType(expr.type.type) &&
+    carriesUntypedPoint(expr, new Map())
+  );
+}
+
+/** True when `expr` has no type yet, or is a number only by the scalar reading
+ * of a name with no declared type, directly or through operators that map over
+ * a collection. The parameter of a function that is already boxed is typed
+ * `number` by its uses: `u` in the body `u - (1, 2)`. */
+function mapsUntypedNumber(expr: Expression): boolean {
+  if (isUntypedAtCollectionSlot(expr) || mapsOverUntypedOperand(expr))
+    return true;
+  if (isMappedNumberApplication(expr)) return true;
+  if (isInferredNumberParameter(expr)) return true;
+  return (
+    isFunction(expr) &&
+    expr.operatorDefinition?._mapsEveryOperand === true &&
+    isSubtype(expr.type.type, 'number') &&
+    expr.ops.some(mapsUntypedNumber)
+  );
+}
+
+/** `mapsPointOverUntypedOperand()`. `known` holds the answer for each
+ * initializer of a local and each function body already read, and `false` for
+ * one that is being read: it can name its own local or function. */
+function carriesUntypedPoint(
+  expr: Expression,
+  known: Map<Expression, boolean>
+): boolean {
+  if (!expr.isValid) return false;
+  const carries = (x: Expression): boolean => carriesUntypedPoint(x, known);
+  const read = (x: Expression | undefined): boolean => {
+    if (x === undefined) return false;
+    let answer = known.get(x);
+    if (answer === undefined) {
+      known.set(x, false);
+      answer = carries(x);
+      known.set(x, answer);
+    }
+    return answer;
+  };
+  if (isSymbol(expr))
+    return read(expr.valueDefinition?._mappedNumberInitializer);
+  if (!isFunction(expr)) return false;
+  switch (expr.operator) {
+    case 'If':
+      return expr.ops.slice(1).some(carries);
+    case 'Which':
+      return expr.ops.some((x, i) => i % 2 === 1 && carries(x));
+    case 'Block':
+      return expr.ops.length > 0 && carries(expr.ops[expr.ops.length - 1]);
+  }
+  // Not tested for the carriers above: the body of a recursive function can be
+  // typed `any`.
+  if (!isTupleOrTupleUnionShapedType(expr.type.type)) return false;
+  const untyped = expr.ops.some((x) => mapsUntypedNumber(x) || carries(x));
+  const def = expr.operatorDefinition;
+  if (!untyped || def?._mapsEveryOperand === true) return untyped;
+  // The body of a function with a declared result ends with a `Typed` marker,
+  // which carries no such value.
+  const literal = def?._lambdaLiteral;
+  return literal !== undefined && read(functionLiteralBody(literal));
 }
 
 /** A collection or a tuple (`COLLECTION_SHAPE_TYPE | tuple`). */
@@ -2055,6 +2180,34 @@ export function devolveAtValuePositions(
 }
 
 /**
+ * Whether a cell of the collection `op` is not a number, when the type of `op`
+ * does not tell and its cells are stored (a `List` literal). A lazy collection
+ * is not read: `.each()` would compute each element of `[1...1e8]`. It is
+ * admitted, and a cell that is not a number is an error when it is evaluated.
+ *
+ * A cell with no known type is admitted, and so is a symbol that is a function
+ * (`[N, 2N]`), as `N` is in `2N`.
+ */
+function storedCellsRefused(op: Expression): boolean {
+  if (
+    typeCouldBeNumericCollection(op.type.type) ||
+    isTensorValue(op) ||
+    !isFiniteIndexedCollection(op) ||
+    op.isLazyCollection ||
+    op.type.matches(INDEXED_COLLECTION_OF_NUMBER)
+  )
+    return false;
+  for (const x of op.each()) {
+    if (x.type.isUnknown || x.isNumber) continue;
+    const t = x.type.type;
+    if (isSymbol(x) && typeof t !== 'string' && t.kind === 'signature')
+      continue;
+    return true;
+  }
+  return false;
+}
+
+/**
  * Validation of arguments is normally done by checking the signature of the
  * function vs the arguments of the expression. However, we have a fastpath
  * for some common operations (add, multiply, power, neg, etc...) that bypasses
@@ -2066,68 +2219,25 @@ export function devolveAtValuePositions(
  *
  * We also assume that the function is threadable.
  *
+ * `operator` gives the number of operands and what is admitted beside numbers: a
+ * point, a value of a kind (the table `NUMERIC_OPERATORS`, `kind-admission.ts`).
+ *
  * The arguments are made canonical.
  *
  * Flattens sequence expressions.
  */
 export function checkNumericArgs(
   ce: ComputeEngine,
-  ops: ReadonlyArray<Expression>,
-  options?:
-    | number
-    | {
-        count?: number;
-        flatten?: string;
-        kindHook?: GroupOneHook;
-        carrier?: boolean | GroupOneHook;
-      }
+  operator: NumericOperator,
+  ops: ReadonlyArray<Expression>
 ): ReadonlyArray<Expression> {
-  let count = typeof options === 'number' ? options : options?.count;
-  const flattenHead =
-    typeof options === 'number' ? undefined : options?.flatten;
-  // `kindHook`: the operator is one of the arithmetic operators of the value
-  // kinds (`Add`, `Subtract`, `Multiply`, `Divide`, `Negate`, `Power`,
-  // `Square`, `Sqrt`, `Root`), and a value of a kind whose head declares
-  // this hook is admitted as an operand (a residue class, a `GF8` element).
-  // `carrier`: the operator's parameters admit a real number (`Ln`, `Log`,
-  // `Exp`), so a value of a kind admitted as a number (`admittedAs: 'real'`
-  // or `'number'`) is admitted as an operand, as at `Sin`, and the
-  // evaluation gives it to the kind's `apply` hook (to its `power` hook for
-  // `Exp`, which is rewritten to `Power(e, x)`). A kind admitted as nothing
-  // (a residue class) is refused. The registry is read now, when the
-  // expression is boxed: an expression refused before the hook was
-  // registered is not checked again. `PlusMinus` checks its operands here
-  // with neither option and refuses a kind value.
-  // When `carrier` names a hook, a kind admitted as a number is admitted
-  // only when its heads also declare that hook. `Exp` and `Exp2` use
-  // `'power'`: they are rewritten to `Power(e, x)` and `Power(2, x)`, and
-  // `Power` refuses at evaluation a kind value whose kind has no `power`
-  // hook, so such a value is refused here, at boxing, as at `Sqrt` and
-  // `Square`.
-  const carrierOption =
-    typeof options === 'object' ? options?.carrier : undefined;
-  const admittedKinds: KindTypeNames | undefined =
-    typeof options === 'object' && options?.kindHook !== undefined
-      ? kindTypeNamesWithHook(ce, options.kindHook)
-      : carrierOption === true
-        ? carrierKindTypeNames(ce)
-        : typeof carrierOption === 'string'
-          ? {
-              has: (name: string) =>
-                carrierKindTypeNames(ce).has(name) &&
-                kindTypeNamesWithHook(ce, carrierOption).has(name),
-            }
-          : undefined;
-
-  // The point arithmetic: the operators that take a point (a tuple) as an
-  // operand (`Add`, `Subtract`, `Multiply`, `Divide`, `Negate`). Every other
-  // operator here refuses one.
-  const admitsPoints =
-    typeof options === 'object' &&
-    (options.kindHook === 'add' ||
-      options.kindHook === 'multiply' ||
-      options.kindHook === 'negate' ||
-      options.kindHook === 'divide');
+  const rule = numericOperandRule(operator)!;
+  let count = rule.count;
+  const flattenHead = rule.flatten ? operator : undefined;
+  // The kinds are read now, when the expression is boxed: an expression refused
+  // before a kind was registered is not checked again.
+  const admittedKinds = kindsAdmittedBy(ce, rule);
+  const admitsPoints = rule.points === true;
 
   // Ellipsis fold barrier: when a direct `ContinuationPlaceholder` operand is
   // present (a notational sum/product like `2 · 4 · … · 2n`), do not lift
@@ -2237,35 +2347,12 @@ export function checkNumericArgs(
       admittedKinds !== undefined &&
       admitsResidueClassOperand(op.type.type, admittedKinds)
     ) {
-      // A residue class (`ResidueClass(2, 4)`, a symbol declared `residue`, a
-      // call of a head whose signature returns `residue`), or a value that may
-      // be one beside numbers (`integer | residue`). The operator has residue
-      // arithmetic (`admittedKinds`), so the class is admitted. It is not a
-      // number: it is admitted before the branches below, which read the
-      // operand as a numeric collection, a tuple or a number, and it is not
-      // given an inferred numeric type at the end of this function
-      // (`excludedFromScalarInference`). A class beside an absent value
-      // (`residue | missing`) is admitted the same way: the absence gives
-      // `NaN`, as for a number. A value that may be a class beside something
-      // that is not a number (`string | residue`) is not admitted here, and
-      // the branches below refuse it as they refuse `string`.
+      // A value of a kind that the operator computes with (a residue class, a
+      // quantity), or a list or a point of them. This comes before the tests
+      // below, which read a tuple or a stored cell as a number. No numeric type
+      // is inferred for it at the end of this function
+      // (`excludedFromScalarInference`).
       xs.push(op);
-    } else if (collectionCellsProvablyNonNumeric(op.type.type, admittedKinds)) {
-      // The static element type is concrete and provably non-numeric
-      // (`list<string^2>`, `set<boolean>`, `list<string | missing>`). The
-      // element type already disproves numericity, so reject WITHOUT
-      // walking: `Ln(["a", "b"])` is an invalid call at boxing, the same as
-      // `Ln("a")`, not a valid call that fails in every cell at evaluation.
-      // This arm must come before every admission below — the absence arm,
-      // which would otherwise admit `list<string | missing>` on the strength
-      // of its `missing` cells, and the tensor arm, which admits any
-      // dimensioned list, whatever its cells hold — and it agrees with
-      // `validateThreadableOperand` on the definition route, so a head on
-      // either route refuses the same collection. Derived from the shared
-      // `typeIsProvablyNonNumericCollection` predicate so this stays in
-      // lockstep with the `Add`/`Multiply` type handlers.
-      isValid = false;
-      xs.push(ce.typeError('number', op.type, op));
     } else if (
       !admitsPoints &&
       (isBareTupleOperand(op) ||
@@ -2280,130 +2367,18 @@ export function checkNumericArgs(
       // (`isBareTupleOperand`).
       isValid = false;
       xs.push(ce.typeError('number', op.type, op));
-    } else if (op.type.facts.containsMissing) {
-      // An absent (`Missing`) or possibly-absent (`T | missing`) operand in a
-      // numeric position. Every numeric operator resolves to `propagate`
-      // (§3.A), so the ABSENCE is admitted — the runtime gate produces `NaN`
-      // in the result cell (strip-before-validate, §3.B). The carrier `T`
-      // still has to satisfy the numeric position: a carrier that is
-      // provably disjoint from `number` and cannot be a numeric collection
-      // or tuple (`boolean | missing`, `string | missing`, an element read
-      // out of a `list<boolean>`) is refused, the way the definition route
-      // (`Sin(q)` with `q: boolean | missing`) already refuses it. Without
-      // this the short path admitted `q + 1` while `Sin(q)` was an error,
-      // and a boolean element read then numerically used wrote `never` onto
-      // its collection instead of erroring. A carrier that could still be
-      // numeric — `unknown`, `number | list`, a bare `missing` (carrier
-      // `never`) — is admitted as before.
-      const carrier = stripMissingFromType(op.type.type);
-      if (
-        carrier !== 'never' &&
-        provablyDisjoint(carrier, 'number') &&
-        !typeCouldBeNumericCollection(carrier) &&
-        !typeCouldBeNumericTuple(carrier)
-      ) {
+    } else if (!numericOperandTypeRefused(op.type.type, admittedKinds)) {
+      // The type can be a number, or a collection or a point of numbers
+      if (storedCellsRefused(op)) {
         isValid = false;
         xs.push(ce.typeError('number', op.type, op));
       } else xs.push(op);
-    } else if (typeCouldBeNumericCollection(op.type.type)) {
-      // The argument's type could be a numeric collection at runtime
-      // (e.g. `list`, `number | list`). Since numeric functions are
-      // threadable, accept it.
-      xs.push(op);
-    } else if (typeCouldBeNumericTuple(op.type.type)) {
-      // The argument is a numeric tuple (point/vector in ℝⁿ). Accept it for
-      // vector arithmetic (Add/Multiply/Negate/Subtract/Divide). Pass through
-      // without inferring its elements to `real` (like the tensor branch).
-      xs.push(op);
-    } else if (isTensorValue(op)) {
-      // The argument is a tensor (matrix or vector). Accept it for tensor
-      // operations like element-wise addition. Tensor-specific validation
-      // (shape compatibility, etc.) happens in the evaluate function.
-      xs.push(op);
-    } else if (isFiniteIndexedCollection(op)) {
-      if (op.type.matches(INDEXED_COLLECTION_OF_NUMBER)) {
-        // (1) The static type already proves every element is a number (mirror
-        // the indeterminate-size branch below). Accept without walking.
-        xs.push(op);
-      } else if (op.isLazyCollection) {
-        // (2) The static element type is indeterminate (`any`/`unknown`), and
-        // this is a lazy collection: `.each()` would materialize every element
-        // just to type-check it. For a large lazy source (item 16:
-        // `\frac{[1...1e8]}{2}` hung `ce.parse`) that is O(size) at
-        // canonicalization time — and the cost does not depend on free
-        // variables. Accept on the strength of laziness REGARDLESS of
-        // `unknowns` and defer element validation to evaluate time — fail-open:
-        // a lazy weak-typed collection of non-numbers now fails at evaluate
-        // rather than erroring at canonicalization.
-        xs.push(op);
-      } else {
-        // (2, eager) An eager, operand-backed collection (e.g. a literal
-        // `List`) with an indeterminate element type: its elements are already
-        // stored, so walking is cheap. Check that all elements are numbers and
-        // infer the type of the elements. Use a local flag: `isValid` may
-        // already be false from an earlier operand, which must not brand this
-        // one with a type error.
-        let allNumbers = true;
-        for (const x of op.each()) {
-          // A function-valued symbol element is accepted without inference,
-          // mirroring the scalar gate's treatment of a bare function symbol
-          // in numeric position (`2·N` stays symbolic and valid). An
-          // `unknown`-typed element is infer-later, mirroring the
-          // unknown-operand branch above. Both keep pathological values like
-          // `[N, 2N]` (a list capturing an operator symbol) OUT of the
-          // element-inference path — the operator-definition corruption
-          // guard (type-inference.test.ts) pins this.
-          const xt = x.type.type;
-          if (isSymbol(x) && typeof xt !== 'string' && xt.kind === 'signature')
-            continue;
-          if (x.type.isUnknown) continue;
-          if (!x.isNumber) {
-            allNumbers = false;
-            break;
-          }
-        }
-        if (!allNumbers) {
-          isValid = false;
-          xs.push(ce.typeError('number', op.type, op));
-        } else xs.push(op);
-      }
     } else if (
-      op.isIndexedCollection &&
-      op.isFiniteCollection === undefined &&
-      op.type.matches(INDEXED_COLLECTION_OF_NUMBER)
-    ) {
-      // An indexed collection of numbers whose size is indeterminate (e.g.
-      // `Range(1, n)` with symbolic `n`). Accept it for broadcasting on the
-      // strength of the element type: iterating to validate the elements —
-      // what the finite branch above does — is not possible here.
-      xs.push(op);
-    } else if (hasInferredType(op) && isSubtype('number', op.type.type)) {
-      // There was an inferred type, and it is a supertype of "number"
-      // e.g. "any". We'll narrow it down to "number" when we infer later.
-      xs.push(op);
-    } else if (
-      op.operatorDefinition?.inferredSignature &&
-      isSubtype('number', op.type.type)
-    ) {
-      // There is an inferred signature, and it is a supertype of 'number
-      // e.g. "any". We'll narrow it down to "number" when we infer later.
-      xs.push(op);
-    } else if (
-      op.operator === 'Hold' ||
-      op.valueDefinition?.value?.operator === 'Hold'
+      (op.operator === 'Hold' ||
+        op.valueDefinition?.value?.operator === 'Hold') &&
+      !collectionCellsProvablyNonNumeric(op.type.type, admittedKinds)
     ) {
       // We keep 'Hold' expressions as is
-      xs.push(op);
-    } else if (op.type.couldMatch('number')) {
-      // The declared type overlaps `number` — a wide value type (`value`,
-      // `scalar`) or a union with a numeric arm (`integer | string`). The
-      // operand COULD be a number, so admit it: arithmetic operators are
-      // permissive at boxing time and reject a non-numeric value at
-      // evaluation time. (Types with their own admission story — collections,
-      // tuples, tensors, `any`/`unknown` — are handled by the branches
-      // above; disjoint types like `string` or `boolean` still error here.)
-      // Note the post-validation `_infer` pass below is a no-op for these:
-      // an explicitly declared type is never rewritten by a use.
       xs.push(op);
     } else {
       // Last chance: an un-applied single-letter builtin operator (`N + 1`)
@@ -2732,33 +2707,14 @@ export function absentPredicateAnswer(operator: string): boolean | undefined {
 }
 
 /**
- * The value an operator with missing behavior `propagate` answers when
- * {@link hasAbsentScalarOperand} is true for its operands: `Missing`.
+ * When {@link hasAbsentScalarOperand} detects absence, an operator that
+ * propagates it returns `Missing` even for a numeric result. For example,
+ * `Sin(Missing)` is `Missing`. An out-of-range numeric list read gives NaN.
  *
- * `Missing` is a result only, and any operator other than a reader
- * (`IsMissing`, `Coalesce`, `AssertPresent`, a branch, a
- * position-preserving accessor) gives `Missing` for an absent operand:
- * `Missing + 2`, `Sin(Missing)` and `Sort(Missing)` are `Missing`. A
- * numeric operator does not turn the absent value into `NaN`: `NaN` is the
- * value of a read outside a list of numbers, not of an operator over an
- * absent value. When no application node is available the answer is
- * `Missing` too.
- *
- * A boolean predicate of the collection and set libraries
- * ({@link absentPredicateAnswer}) answers a boolean, not `Missing`: such a
- * predicate is two-valued, as a comparison is.
- *
- * A coordinate accessor (`PointX`, `PointY`, `PointZ`) whose application
- * is typed as a number answers `NaN`: a coordinate is a number, and a
- * coordinate of an absent point is `NaN`, as `First` and `At` give for a
- * read with no element. So `PointX(Missing)` and `PointX(If(c, (1, 2)))`
- * after `c := False` are `NaN`, the value that the held form `If(c, 1)`
- * gives there. The coordinates of an absent LIST of points (an application
- * typed as a list) are `Missing`, as the held form `If(c, [1, 3])` gives.
- *
- * Source: `docs/ERROR-MODEL.md`, "`Missing` is a result only — user
- * decision of 2026-11-02", which replaces the reading of 2026-07-24 and
- * 2026-09-25 that a numeric operator over `Missing` is `NaN`.
+ * Collection and set predicates in {@link absentPredicateAnswer} return
+ * a boolean.
+ * A coordinate read from an absent point gives NaN if the result is a
+ * number. A missing list of coordinates stays `Missing`.
  */
 export function absentScalarMarker(
   ce: ComputeEngine,
@@ -4760,56 +4716,27 @@ function isPointListType(t: Type): boolean {
 }
 
 /**
- * PHASE 2 of `docs/INFERENCE_ROADMAP.md` (2026-08-18): distribute a
- * collection parameter's ELEMENT type onto the symbol elements of a
- * List/Tuple LITERAL operand, so `f([a, b])` against `(list<number>) -> …`
- * infers `a: number` and `b: number` — the same write `f(a)` would make,
- * which previously died at the literal's boundary. Conservative: only
- * literal List/Tuple operands, only SYMBOL elements, and only a usable
- * element type (`unknown`/`any` distribute nothing).
+ * Use the parameter's element type to infer unassigned symbols in list
+ * and tuple literals. For example, a matrix parameter makes the entries of
+ * `[[x, y], [z, w]]` numeric. A literal alone imposes no such constraint.
  *
- * An element that is itself a List/Tuple literal receives the element type
- * in the same way: a row of a `matrix` parameter must be a vector, so
- * `PseudoInverse([[x, y], [z, w]])` infers `x`, `y`, `z` and `w` as
- * numbers. Another application keeps its own inference. A literal list does
- * not infer its free symbols by itself (`narrowFreeSymbolCells()`,
- * `canonical-utils.ts`): only a parameter that requires a type of its
- * elements does.
- *
- * A union parameter (`collection<nothing | number> | number` at `Median`)
- * distributes the element type of its one arm that admits a list literal,
- * and nothing when several arms admit one. A tensor parameter of unknown rank
- * (`tensor`, `tensor<integer>`) distributes nothing: its element type
- * `T | tensor<T>` admits a list, so a cell of that type would remove the
- * shape of the literal. A tuple literal at `broadcastable<T>` is one `T`,
- * because a call does not map over a tuple. A valueless symbol cell gets the
- * element type without its `nothing` member, and a symbol cell that holds a
- * value gets no type (`symbolCellType()`).
+ * Recurse only into literals. Other calls infer their own arguments.
+ * Skip unconstrained elements and tensors of unknown rank, whose elements
+ * could themselves be lists. `symbolCellType` excludes `nothing` and leaves
+ * symbols that already hold values alone.
  */
 function distributeLiteralElementInference(op: Expression, param: Type): void {
   if (!isFunction(op, 'List') && !isFunction(op, 'Tuple')) return;
   if (typeof param === 'string') return;
   const resolved = resolveTypeAlias(param);
   if (typeof resolved === 'object' && resolved.kind === 'union') {
-    // A union parameter (`collection<number> | distribution | number` at
-    // `Mean`) has no element type of its own. When exactly one arm admits
-    // a list of any contents, the call is admitted through that arm, and
-    // that arm gives the element type: `Mean([p, q])` infers `p` and `q` as
-    // numbers. The test does not read the type of the literal, which reads a
-    // free symbol as a number cell: `p` and `q` can be lists, and then
-    // `[p, q]` is a matrix, not a vector. So `matrix | vector`
-    // (`MatrixMultiply`) has two arms that admit a list, and it distributes
-    // nothing. A tuple literal is tested against `tuple` in the same way,
-    // but a tuple of symbols without a type is not admitted by its type, so
-    // this pass does not run on it (see the tuple branch below), and
-    // `Mean((w1, w2))` leaves `w1` unknown.
+    // Infer only when one arm accepts the literal. Its current type can
+    // mislead us because a free symbol looks numeric even if it will hold
+    // a list. For example, [p, q] could be a vector or a matrix.
     //
-    // An arm of points (`collection<tuple>` at `Mean`) is skipped when no
-    // element of the literal is a point (a `Tuple` literal or an element
-    // typed as a tuple): a free symbol is read as a number, as `Add` reads
-    // it, so `Mean([p, q])` infers `p` and `q` as numbers. In
-    // `Mean([(a, b), (c, d)])` two arms admit the literal, and nothing is
-    // distributed.
+    // Consider point lists only when an element looks like a point.
+    // This lets Mean([p, q]) infer numbers while leaving the choice open
+    // for Mean([(a, b), (c, d)]).
     const literal = op.operator === 'Tuple' ? 'tuple' : 'list';
     const showsPoint = op.ops.some(
       (el) => isFunction(el, 'Tuple') || el.type.matches('tuple')
@@ -5028,74 +4955,28 @@ function strictTrialRefusesUnheldError(
 }
 
 /**
- * R1 overlap admission (§4.4 of
- * `docs/plans/2026-08-22-type-handlers-on-types.md`) — the verdict for
- * "every other parameter" once the specialized admissions (arrow slots,
- * value components, deferred collections, placeholder signatures) have
- * declined:
+ * Decide whether a call can wait for a run-time argument check.
+ * A concrete value decides directly. For example, a symbol declared
+ * `number` can hold the integer 2. For a symbolic argument, require
+ * overlap with the parameter type and let `runtimeConformanceError`
+ * check the eventual value. Callers mark the position in `deferredIdx`
+ * to avoid narrowing a symbol on provisional evidence.
  *
- * - a CONCRETE argument decides exactly: a held value satisfying the
- *   parameter admits the operand even though its declared type does not
- *   (`n: number` holding `2` at an `integer` slot), and a wrong one keeps
- *   the boxing-time refusal (`FactorInteger("abc")` is still an error at
- *   boxing);
- * - a SYMBOLIC argument admits iff its type OVERLAPS the parameter — the
- *   two share an inhabitant (`number` at a `complex` slot, they share
- *   `complex`) — deferring the decision to the runtime
- *   conformance check at dispatch (`runtimeConformanceError`); `string` at
- *   `integer` shares nothing and still refuses at boxing.
+ * Respect specialized checks for callbacks and collections. For example,
+ * `list<string>` and `list<number>` both admit the empty list, but no
+ * nonempty list satisfies both.
  *
- * Admission is provisional either way — callers record the position in
- * `deferredIdx` so the final `_infer(param)` narrowing does not write on a
- * guess.
- *
- * Two scoping rules, both load-bearing:
- *
- * - The admission applies only at parameters the runtime conformance check
- *   polices (`runtimeCheckExemptParam` is the shared classifier): the
- *   specialized admissions that already declined are the AUTHORITY for
- *   their kinds — re-admitting after `overlapsForDeferredValidation`
- *   refuted a collection would undo D6.2: `typesOverlap` reads
- *   `list<list<string>> ∧ matrix` as inhabited (the empty list is a value
- *   of both), so without this rule `Determinant(lls)` with
- *   `lls: list<list<string>>` is admitted at boxing (measured 2026-10-25,
- *   `broadcast-shape-lift.test.ts`). `typesOverlap(list<number>, matrix)`
- *   is `false` (measured 2026-10-24), so a plain rank mismatch does not
- *   need the rule. Without the rule, the type of a self-referential alias
- *   at a collection parameter also overflows the stack
- *   (`tuple-shape-gates.test.ts`, measured 2026-10-25). Re-admitting after
- *   `arrowSlotAdmission` refused
- *   would undo Design E, and a nested `any` operand (`tuple<any>`) must stay
- *   refused at a tuple parameter (D8 waives a TOP-LEVEL `any` only; a
- *   nested `unknown` is deferred by `overlapsForDeferredValidation` itself
- *   since 2026-09-30 — `admission-gate-parity` pins both routes).
- * - Never inside a FIRST-PASS overload-resolution trial: arm viability
- *   keeps the strict reading, or a narrower arm becomes spuriously viable
- *   and captures the call — `p: ((integer) -> integer) & ((number) ->
- *   number)` applied to a declared `number` must keep selecting the number
- *   arm and type `number` (`overload-trials.test.ts`). When NO arm is
- *   strictly viable, resolution re-runs with the admission active
- *   (`overlapTrial`), and the selected arm's real validation admits — see
- *   the second-pass block in `validateArguments`.
+ * Overload resolution tries strict matches first. Otherwise an integer
+ * overload could capture a call with a declared number even when a
+ * number overload fits. Only retry with overlap if no strict match exists.
  */
-
 function overlapAdmission(op: Expression, param: Type): boolean {
-  // A callable-plus-numeric union parameter is exempt from the classifier
-  // only on account of its callable arm, which is no authority over a
-  // non-callable operand — see `unionOfCallableAndNumericArms`. An operand
-  // that could be callable does not reach this admission: `arrowSlotAdmission`
-  // runs first at such a parameter and returns its own verdict — `admit` or a
-  // minted error — for every operand it cannot prove non-callable.
+  // A callable-or-numeric parameter reaches this check only for a
+  // non-callable operand. The callback check handles the other cases.
   //
-  // A parameter with an `unknown` arm is exempt from the classifier only
-  // because it admits every value. An operand typed `error` that does not
-  // hold an error value (a symbol declared `error` with no value, see
-  // `isErrorTypedWithoutErrorValue()`) is not a subtype of `unknown`, but
-  // its type overlaps every type, so such a parameter admits it, as a
-  // `number` parameter does. Before, a library operator `(unknown) ->
-  // unknown` and a function-literal parameter `a: unknown` refused it, while
-  // a function name declared `(unknown) -> unknown` and a parameter `T`
-  // with `T: unknown` admitted it.
+  // An `unknown` arm accepts a symbol typed `error` that holds no error
+  // value. Its type overlaps every type even though the subtype check
+  // alone would reject it.
   if (
     isErrorTypedWithoutErrorValue(op) &&
     paramArms(param).some((a) => a === 'unknown')
@@ -5108,14 +4989,9 @@ function overlapAdmission(op: Expression, param: Type): boolean {
   // A dictionary is judged by its entries: the type `record{a: real}` of
   // `{a: 1.5}` overlaps `record{a: integer} | string`.
   if (isDictionary(op) && admissionOf(op, param) === 'refute') return false;
-  // A symbol that holds a point is judged by that point, as the point
-  // literal is (`pointComponentRefuted`): `concreteValueOf()` follows a
-  // symbol to a held number, not to a held tuple, so without this test the
-  // overlap of the types alone admits `r` holding `(1.5, 2)` at
-  // `tuple<integer, integer> | string`, while the literal `(1.5, 2)` is
-  // refused there, and `r` is refused at `tuple<integer, integer>` (a
-  // parameter exempt from this admission, which the overlap deferral
-  // decides). The call then failed only when it was evaluated.
+  // Check a point held by a symbol just like a literal. `concreteValueOf`
+  // does not follow symbols to tuples, and type overlap alone would accept
+  // (1.5, 2) where both coordinates must be integers.
   if (pointComponentRefuted(op, param)) return false;
   const opType = op.type.type;
   if (
@@ -6504,6 +6380,35 @@ function kindOperandAdmitted(
 }
 
 /**
+ * Whether the operand `op` at the position `idx` is a point that the library
+ * operator takes: `-p`, `p - q`, `p / 2`. The signature of the operator names
+ * numbers only, and `checkNumericArgs()` admits the point on the canonical
+ * route by the same table (`numericOperandRule()`, `points`).
+ *
+ * A tuple with a component that is not a number, or that is a list, is not a
+ * point, and a point is not a divisor (`isPointArithmeticError()`). A list
+ * inside a nested tuple is not looked for: as on the canonical route, the
+ * evaluation gives the error at that component.
+ */
+function pointOperandAdmitted(
+  ce: ComputeEngine,
+  op: Expression,
+  idx: number,
+  internals: ValidateArgumentsInternals | undefined
+): boolean {
+  const name = internals?.operatorName;
+  const t = op.type.type;
+  if (name === undefined || !isTupleShapedType(t)) return false;
+  if (numericOperandRule(name)?.points !== true) return false;
+  if (name === 'Divide' && idx > 0) return false;
+  return (
+    isLibraryKindOperator(ce, name, internals?.operatorDefinition) &&
+    typeCouldBeNumericTuple(t) &&
+    !isListCoordinateTupleType(t)
+  );
+}
+
+/**
  * True when `op` is the one operand of the library `Abs` and is a symbol
  * whose type is inferred from its value, a set or a string. `|n|` is then
  * the count of the value of `n` when it is evaluated: boxing does not write
@@ -7203,6 +7108,14 @@ export function validateArguments(
         internals
       )
     ) {
+      result.push(op);
+      deferredIdx.add(result.length - 1);
+      continue;
+    }
+    // A point at an operator of the point arithmetic — see
+    // `pointOperandAdmitted`. Deferred: a point is not evidence of the scalar
+    // type of the parameter.
+    if (pointOperandAdmitted(ce, op, idx, internals)) {
       result.push(op);
       deferredIdx.add(result.length - 1);
       continue;

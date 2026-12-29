@@ -1,4 +1,5 @@
 import { ComputeEngine } from '../../../../src/compute-engine.js';
+import { executeEpsil } from '../../../../src/epsil/execute-epsil.js';
 
 describe('List reductions', () => {
   /**
@@ -494,6 +495,206 @@ describe('Broadcasting over lists', () => {
       expect(dHost(host, ['Abs', ['List', 'x', x2]])).toBe('D(|[x,x^2]|, x)');
       expect(dHost(host, ['Abs', ['Tuple', 'x', 2]])).toBe(
         'Real(Conjugate(x)) / sqrt(|x|^2 + 4)'
+      );
+    });
+  });
+});
+
+describe('cellwise derivatives with unresolved rank', () => {
+  test('the square inside the arctangent derivative is cellwise too', () => {
+    const ce = new ComputeEngine();
+    ce.declare('W', 'any');
+    const d = ce.box(['D', ['Arctan', ['Multiply', 't', 'W']], 't']).evaluate();
+    ce.assign('W', ce.box(['List', ['List', 1, 2], ['List', 3, 5]]));
+    ce.assign('t', 1);
+    expect(d.evaluate().toString()).toBe('[[1/2,2/5],[3/10,5/26]]');
+  });
+
+  test.each(['any', 'tensor<number>', 'number | matrix', 'list', 'broadcastable<number>'])(
+    'a derivative stored before a %s assignment combines corresponding cells',
+    (type) => {
+      const ce = new ComputeEngine();
+      ce.declare('W', type);
+      const d = ce.box(['D', ['Sin', ['Multiply', 't', 'W']], 't']).evaluate();
+      const m = ce.box(['List', ['List', 1, 2], ['List', 3, 5]]);
+      ce.assign('W', m);
+      ce.assign('t', 0);
+      expect(d.N().toString()).toBe('[[1,2],[3,5]]');
+      ce.assign('t', 1);
+      const expected = ce.box(['D', ['Sin', ['Multiply', 't', m]], 't']);
+      expect(d.N().toString()).toBe(expected.evaluate().N().toString());
+    }
+  );
+
+  test.each(['2', '[1,2]', '[[1,2],[3,5]]', '[[1,2],[3]]'])(
+    'at t = 0 the derivative of sin(t*u) gives u for %s',
+    (arg) => {
+      const ce = new ComputeEngine();
+      const result = executeEpsil(
+        ce,
+        `function f(u) { D(sin(t*u),t) }\nlet d=f(${arg})\nlet t=0\nd`
+      );
+      expect(result.value.toString()).toBe(arg);
+    }
+  );
+});
+
+describe('CE-5025: a function applied to each element of a matrix', () => {
+  /**
+   * The product `f′(g)·g′` of the chain rule is taken element by element. The
+   * `Multiply` of two matrices is the matrix product, and `g^2` in a formula
+   * such as `1/(1 + g^2)` is the matrix power.
+   */
+
+  const run = (source: string): string =>
+    String(executeEpsil(new ComputeEngine(), source).value);
+
+  test.each([
+    ['sin([[t, 2t], [3t, 5t]])', '[[sin(t),sin(2t)],[sin(3t),sin(5t)]]'],
+    [
+      'D(sin([[t, 2t], [3t, 5t]]), t)',
+      '[[cos(t),2cos(2t)],[3cos(3t),5cos(5t)]]',
+    ],
+    ['D(ln([[t, 2t], [3t, 5t]]), t)', '[[1 / t,1 / t],[1 / t,1 / t]]'],
+    ['D(sin([[t], [2t]]), t)', '[[cos(t)],[2cos(2t)]]'],
+    ['D(sin([[t, 2t]]), t)', '[[cos(t),2cos(2t)]]'],
+    ['D(sin([t, 2t]), t)', '[cos(t),2cos(2t)]'],
+    // The matrix is the value of a sum, a product or a call.
+    ['D(sin(t*[[1, 2]] + 1), t)', '[[cos(t + 1),2cos(2t + 1)]]'],
+    ['g(x) = [[x, 2x]]; D(sin(g(t)), t)', '[[cos(t),2cos(2t)]]'],
+    [
+      'h(x: broadcastable<number>) = x^2 + 1; D(h(t*[[1, 2], [3, 5]]), t)',
+      '[[2t,8t],[18t,50t]]',
+    ],
+    // The function is called for each cell, also inside another function.
+    [
+      'h(x: broadcastable<number>) = x^2; D(sin(h([[t, 2t], [3t, 5t]])), t)',
+      '[[2t * cos(t^2),8t * cos(4t^2)],[18t * cos(9t^2),50t * cos(25t^2)]]',
+    ],
+    ['D(sin([[t, 2], [3]]), t)', '[[cos(t),0],[0]]'],
+    ['D(D(sin([[t, 2t]]), t), t)', '[[-sin(t),-4sin(2t)]]'],
+    ['D(sin([[1, 2], [3, 4]]), t)', '[[0,0],[0,0]]'],
+    // Rows are paired with the elements of a list, as in the quotient.
+    ['D([t, t^2] / [[t, 2t], [3t, 5t]], t)', '[[0,0],[1/3,1/5]]'],
+    // These products are matrix products.
+    ['D([[t, 2t], [3t, 5t]]^2, t)', '[[14t,24t],[36t,62t]]'],
+  ])('%s is %s', (source, expected) => {
+    expect(run(source)).toBe(expected);
+  });
+
+  test('a Matrix literal of LaTeX', () => {
+    const ce = new ComputeEngine();
+    const d = ce.parse(
+      '\\frac{d}{dt}\\sin(\\begin{pmatrix}t&2t\\\\3t&5t\\end{pmatrix})'
+    );
+    expect(d.evaluate().toString()).toBe(
+      '[[cos(t),2cos(2t)],[3cos(3t),5cos(5t)]]'
+    );
+  });
+
+  const m = 'let m = [[1, 2], [3, 5]]; ';
+
+  test.each([
+    ['sin(t*m)', Math.cos(1)],
+    ['exp(t*m)', Math.exp(1)],
+    ['ln(sin(t*m))', 1 / Math.tan(1)],
+  ] as const)('an inferred list stays a name in D(%s, t)', (formula, cell) => {
+    const ce = new ComputeEngine();
+    const d = executeEpsil(ce, m + `D(${formula}, t)`).value;
+    expect(d.toString()).toContain('m * t');
+    ce.assign('t', 1);
+    expect(d.N().at(1)?.at(1)?.re).toBeCloseTo(cell, 12);
+  });
+
+  test('a declared matrix uses HadamardProduct throughout the explanation', () => {
+    const ce = new ComputeEngine();
+    ce.declare('A', 'matrix');
+    ce.assign('A', ce.box(['List', ['List', 1, 2], ['List', 3, 5]]));
+    for (const f of ['\\sin(tA)', '\\exp(tA)']) {
+      const steps = ce.parse(f).explain('D', { variable: 't' }).steps;
+      expect(steps.length).toBeGreaterThan(0);
+      for (const step of steps)
+        expect(step.value.toString()).toMatch(/^HadamardProduct\(/);
+    }
+  });
+
+  test.each(['list', 'list<list<number>>', 'any'])(
+    'a %s of uneven rows has the same derivative before and after assignment',
+    (type) => {
+      const ce = new ComputeEngine();
+      ce.declare('W', type);
+      const formula = ['Sin', ['Multiply', 't', 'W']] as const;
+      const d = () => ce.box(['D', formula, 't']).evaluate();
+      const early = d();
+      const rows = ce.box(['List', ['List', 1, 2], ['List', 3]]);
+      ce.assign('W', rows);
+      const late = d();
+      const { steps } = ce.box(formula).explain('D', { variable: 't' });
+      expect(steps.length).toBeGreaterThan(0);
+      for (const step of steps) expect(step.value.operator).toBe('Apply');
+      ce.assign('t', 1);
+      const literal = ce.box(['D', ['Sin', ['Multiply', 't', rows]], 't']);
+      const expected = literal.evaluate().N().toString();
+      expect(early.N().toString()).toBe(expected);
+      expect(late.N().toString()).toBe(expected);
+      expect(steps.at(-1)!.value.N().toString()).toBe(expected);
+    }
+  );
+
+  test('a square in the scalar derivative stays cellwise for a matrix', () => {
+    expect(run(m + 'let d = D(arctan(t*m), t); let t = 1; d')).toBe(
+      '[[1/2,2/5],[3/10,5/26]]'
+    );
+  });
+
+  test('other calls without a scalar rule stay a D', () => {
+    expect(run(m + 'D(BesselJ(2, t*m), t)')).toBe('D(BesselJ(2, m * t), t)');
+    expect(run(m + 'D(t / m, t)')).toBe('D(t / m, t)');
+    expect(run(m + 'h(x: broadcastable<number>) = x^2 + 1; D(h(t*m), t)')).toBe(
+      'D(h(m * t), t)'
+    );
+    expect(
+      run(m + 'h(x: broadcastable<number>) = x^2 + 1; D(sin(h(t*m)), t)')
+    ).toBe('D(sin(h(m * t)), t)');
+  });
+
+  test('a call that does not depend on the variable is a constant', () => {
+    expect(run(m + 'h(x: broadcastable<number>) = x^2 + 1; D(t*h(m), t)')).toBe(
+      'h(m)'
+    );
+  });
+
+  test('the derivative of each cell equals a central difference', () => {
+    const ce = new ComputeEngine();
+    const at = (source: string): number[] =>
+      executeEpsil(ce, source)
+        .value!.N()
+        .ops!.flatMap((row) => row.ops!.map((cell) => cell.re));
+    const M = '[[t/9, 2t/9], [3t/9, 5t/9]]';
+    const calls = [
+      `arctan(${M})`,
+      `arcsin(${M})`,
+      `tanh(${M})`,
+      `sqrt(${M})`,
+      `Root(${M}, 3)`,
+      `2^${M}`,
+      `${M}^t`,
+      `1/${M}`,
+      `${M}/[[t, 1], [t, t^2]]`,
+      `Log(${M}, 3)`,
+      `BesselJ(2, ${M})`,
+      `Gamma(2.5, ${M})`,
+      `LambertW(${M})`,
+      `sin(cos(${M}))`,
+    ];
+    calls.forEach((call, i) => {
+      executeEpsil(ce, `f${i}(t) = ${call}; d${i}(t) = D(${call}, t)`);
+      const derivative = at(`d${i}(1.1)`);
+      const above = at(`f${i}(1.1001)`);
+      const below = at(`f${i}(1.0999)`);
+      expect(derivative.length).toBe(4);
+      derivative.forEach((x, k) =>
+        expect(x).toBeCloseTo((above[k] - below[k]) / 2e-4, 5)
       );
     });
   });

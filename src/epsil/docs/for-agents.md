@@ -264,6 +264,10 @@ let sym = sqrt(2) * sqrt(2) // symbolic radicals reduce exactly
 // ➔ "1/2, 2, 3.141592654"
 ```
 
+`N(expr)` can round intermediate values. When the result depends on a rounding
+function or a comparison, use `N(evaluate(expr))`: it computes exactly first,
+and rounds only the result.
+
 Functions, recursion (self-reference works in a one-step definition, with
 any number of recursive calls — `fib(n-1) + fib(n-2)` is fine), and closures:
 
@@ -473,7 +477,10 @@ sort([3, 1, 4, 1, 5], (a, b) => a > b)
   statement) is listed too when it is a finite generator:
   `map(u => u + 1, [5, 6])` gives the list `[6, 7]`, in the text, the
   MathJSON and the LaTeX of the value. A range stays a range.
-- **Output is the engine's textual form, with Epsil symbols**: a string
+- **Console output.** `print` shows the first 100 elements of each list or
+  range, including nested lists, with `...` if more follow. `listFrom` does
+  not bypass that limit.
+- **The final CLI value is the engine's textual form, with Epsil symbols**: a string
   prints in quotes (`"florb"`), a boolean as `true`/`false`, the absence
   markers as `nothing`/`missing`, and a symbol unquoted (`a1`). A value that
   is still a lazy collection (a `Range`, a generator with no last element)

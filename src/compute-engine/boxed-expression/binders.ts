@@ -1,6 +1,7 @@
 import { carryImplicitLiteral } from './implicit-variable-rule.js';
 import { ruleWildcardNames } from './pattern-utils.js';
 import {
+  canonicalRequest,
   captureFormulaRequest,
   isFormulaHead,
   pendingFormula,
@@ -40,7 +41,6 @@ import {
   isFreeCallHead,
   freeBinding,
 } from './type-guards.js';
-import { holdsFunction } from './definition-guards.js';
 import {
   ANONYMOUS_SLOT_NAMES,
   functionLiteralParameterNames,
@@ -50,9 +50,9 @@ import { assertLiveBinding, isTombstoned } from './binding-tombstone.js';
 import {
   binderBoundAt,
   declaredBinders,
-  mapOwnIndexClause,
+  mapOperandParts,
   matchCaseCaptureNames,
-  ownIndexClauseAt,
+  outsidePartsAt,
   setBuilderVariables,
   type DeclaredBinders,
 } from './binding-sites.js';
@@ -80,11 +80,12 @@ import {
 /**
  * The names bound BY THIS NODE (not by its descendants).
  *
- * Three sources: a scoped expression (`Block`, `Sum`, `Comprehension`, …) owns
+ * Four sources: a scoped expression (`Block`, `Sum`, `Comprehension`, …) owns
  * a `localScope` whose bindings are its bound variables, a `Function` literal
- * binds its parameter list, and a `MatchCase` binds the captures of its
+ * binds its parameter list, a `MatchCase` binds the captures of its
  * pattern (`matchCaseCaptureNames()`, `binding-sites.ts`) in its guard and
- * its body.
+ * its body, and a set-builder that is not canonical binds its variables
+ * (`setBuilderVariables()`).
  *
  * Lives in its own module because both the traversal in `utils.ts`
  * (`collectBinderNames`, for capture-avoiding substitution) and the equality
@@ -98,8 +99,12 @@ export function boundVariableNames(expr: Expression): readonly string[] {
   // fresh one keeps the equality walk allocation-free on the hot path.
   const bindings = expr.localScope?.bindings;
   const isLambda = isFunction(expr, 'Function');
-  // A `MatchCase` has no scope: it binds the captures of its pattern.
-  if (!isLambda && !bindings?.size) return matchCaseCaptureNames(expr);
+  // A `MatchCase` has no scope: it binds the captures of its pattern. A
+  // set-builder that is not canonical has none either.
+  if (!isLambda && !bindings?.size)
+    return isFunction(expr, 'Set')
+      ? (setBuilderVariables(expr)?.names ?? NO_BINDERS)
+      : matchCaseCaptureNames(expr);
 
   const names: string[] = [];
   if (bindings) names.push(...bindings.keys());
@@ -194,60 +199,6 @@ export function markCallableHome(def: BoxedDefinition, scope: Scope): void {
   callableHomes.set(half, scope);
 }
 
-/** The binding record of a function that a program declared again: the name,
- * the scope that held the record, and the record that took its place there. */
-type ReplacedFunctionRecord = BoxedDefinition & {
-  _replacedIn?: { scope: Scope; name: string; by: BoxedDefinition };
-};
-
-/**
- * Record that a program replaced `def`, the binding record that `scope` held
- * for `name`, by the record `by`. Does nothing unless `def` is an operator
- * definition (a function made with `function`). A call or a callback that was
- * boxed with `def` then has the definition that `scope` holds
- * (`currentDefinition()`).
- *
- * The definition loses its callable home: `detachedDefinition()` shares it,
- * and must not lead to the new definition.
- */
-export function noteReplacedFunction(
-  ce: ComputeEngine,
-  def: BoxedDefinition,
-  scope: Scope,
-  name: string,
-  by: BoxedDefinition
-): void {
-  if (!('operator' in def)) return;
-  beforeDefinitionWrite(def.operator);
-  callableHomes.delete(def.operator);
-  (def as ReplacedFunctionRecord)._replacedIn = { scope, name, by };
-  ce._hasReplacedFunction = true;
-}
-
-/**
- * The definition of an occurrence that was boxed with the record `def`. It is
- * `def`, unless a program declared the name of a function again
- * (`noteReplacedFunction()`): then it is the definition that the scope holds
- * now. After `function f(x) { x + 1 }` and `function g() { f(1) }`, a later
- * `let f = (x) => x + 100` changes the function that `g` calls.
- *
- * Until the declaration gives the new variable its value, an evaluation reads
- * the definition before it (`definitionBeforeValue()`): `let f = g(1)` calls
- * the earlier function.
- */
-export function currentDefinition(
-  ce: ComputeEngine,
-  def: BoxedDefinition
-): BoxedDefinition {
-  const replaced = (def as ReplacedFunctionRecord)._replacedIn;
-  // A refused declaration put `def` back in the scope, and `ce.undeclare()`
-  // can then remove it: it leaves a value definition in the record.
-  if (replaced === undefined || !('operator' in def)) return def;
-  const found = replaced.scope.bindings.get(replaced.name) ?? replaced.by;
-  if (found === def) return def;
-  return definitionBeforeValue(ce, found) ?? currentDefinition(ce, found);
-}
-
 /** For the record of a variable that a program declared again, the record
  * that it replaced (`notePrecedingDefinition()`). */
 const precedingDefinitions = new WeakMap<BoxedDefinition, BoxedDefinition>();
@@ -276,32 +227,6 @@ export function notePrecedingDefinition(
 }
 
 /**
- * Run `fn` before the variable `def` gets its first value, when its
- * declaration replaced a function. In `fn`, a call of the name reads that
- * function, also when the declaration gives no value (`let f`).
- */
-export function beforeFunctionIsReplaced(
-  def: BoxedDefinition,
-  fn: () => void
-): void {
-  const earlier = precedingDefinitions.get(def);
-  if (
-    earlier === undefined ||
-    !('value' in def) ||
-    def.value.storedValue !== undefined ||
-    !('operator' in earlier || holdsFunction(earlier))
-  )
-    return;
-  const initialized = def.value._initializedByDeclaration;
-  def.value._initializedByDeclaration = true;
-  try {
-    fn();
-  } finally {
-    def.value._initializedByDeclaration = initialized;
-  }
-}
-
-/**
  * The definition that `def` replaced, while `def` is a variable that a program
  * declared again and that has no value yet. `undefined` otherwise. In
  * `let r = g(1)`, before a `let f = …` of the same program, the call of `f` in
@@ -326,8 +251,7 @@ export function definitionBeforeValue(
 
 /**
  * A record with the definition of `def`, for the initializer that declares
- * its name again. `noteReplacedFunction()` does not mark this record, so a
- * name in the initializer keeps the earlier function after the declaration:
+ * its name again. The initializer keeps the earlier function:
  * after `let f = f`, `f(1)` calls the earlier `f`, and not itself. A value
  * definition is returned as it is: the value of the variable is read when the
  * initializer runs.
@@ -350,9 +274,10 @@ registerDefinitionSideTable(keptDefinitions as WeakSet<object>);
  * makes a new record from the operator definition of an occurrence.
  */
 export function keptDefinition(def: BoxedDefinition): BoxedDefinition {
-  if ('operator' in def && !keptDefinitions.has(def.operator)) {
-    beforeDefinitionWrite(def.operator);
-    keptDefinitions.add(def.operator);
+  const half = 'operator' in def ? def.operator : def.value;
+  if (!keptDefinitions.has(half)) {
+    beforeDefinitionWrite(half);
+    keptDefinitions.add(half);
   }
   return detachedDefinition(def);
 }
@@ -611,24 +536,16 @@ export function noteReplacedVariable(ce: ComputeEngine): void {
   enginesWithReplacedVariables.add(ce);
 }
 
-/** Whether a call can be bound to a replaced definition of a variable of a
- * program. The compiler searches for such calls only then. */
+/** Whether a call can be bound to a previous program variable. */
 export function hasReplacedVariables(ce: ComputeEngine): boolean {
   return enginesWithReplacedVariables.has(ce);
 }
 
-/** Whether a call bound to `def` keeps it when its name is declared again:
- * `def` is a constant of a program that has a value. */
-function keepsProgramConstant(def: BoxedValueDefinition): boolean {
-  return (
-    def.isConstant === true &&
-    def._programVariable &&
-    def.storedValue !== undefined
-  );
-}
+/** Definitions introduced by a Program, as opposed to host declarations. */
+export const programBindings = new WeakSet<BoxedDefinition>();
 
 /**
- * The constant of a program that `occurrence`, a symbol or a call, is bound
+ * The variable of a program that `occurrence`, a symbol or a call, is bound
  * to, when the name has another definition in the current scope: a later
  * program declared it again. `undefined` otherwise. A reader that boxes the
  * occurrence again by its name (from MathJSON) must bind the name to this
@@ -638,7 +555,7 @@ export function replacedProgramConstant(
   occurrence: Expression
 ): BoxedDefinition | undefined {
   const own = occurrence.valueDefinition;
-  if (own === undefined || !keepsProgramConstant(own)) return undefined;
+  if (!own?._programVariable || own.storedValue === undefined) return undefined;
   const name = isSymbol(occurrence)
     ? occurrence.symbol
     : isFunction(occurrence)
@@ -662,11 +579,8 @@ export function replacedProgramConstant(
  * `g` of that chain under a scope that declares another `g`, as the call
  * `g(1)` boxed there does.
  *
- * An occurrence bound to a constant of a program calls the function of that
- * constant, also after a later program declares the name again in the same
- * scope: a function keeps the value of a constant that it read when it was
- * made. A constant with no value (its declaration was refused) is read
- * through its scope, as a variable is. */
+ * A program variable is identified by the binding captured when boxing.
+ * A later declaration creates its own binding, even in the same scope. */
 export function callableBindingInContext(
   ce: ComputeEngine,
   name: string,
@@ -679,8 +593,7 @@ export function callableBindingInContext(
       : ce.lookupDefinition(name);
   const half = 'value' in own ? own.value : own.operator;
   const home =
-    ('value' in own && keepsProgramConstant(own.value)) ||
-    keptDefinitions.has(half)
+    ('value' in own && own.value._programVariable) || keptDefinitions.has(half)
       ? undefined
       : callableHomes.get(half);
   const start = ce.context.lexicalScope;
@@ -873,15 +786,6 @@ export function pointDefinition(
   return last;
 }
 
-// A block initializer reads the outer name in a temporary frame. A
-// mutable program variable there follows later declarations in its home
-// scope. A program initializer itself keeps its prior binding.
-const blockInitializerFrames = new WeakSet<Scope>();
-
-export function markBlockInitializerFrame(frame: Scope): void {
-  blockInitializerFrames.add(frame);
-}
-
 /**
  * The definition that an occurrence of `name`, bound to `own` when it was
  * boxed in the scope `home`, reads: the first binding of `name` up the chain
@@ -889,9 +793,9 @@ export function markBlockInitializerFrame(frame: Scope): void {
  * in an ancestor of `home` below the scope of `own`, which hides `own`, or,
  * when no scope of the chain holds `own` any more (a removed declaration), a
  * binding of the name by which `own` was replaced. With no binding of the
- * name on the chain, `own`. A constant of a program that was replaced is
- * `own` too: an occurrence keeps the constant that it was boxed with
- * (`keepsProgramConstant()`). The current scope plays no part. The walk skips the
+ * name on the chain, `own`. An occurrence of a program binding keeps
+ * that binding after another program replaces it.
+ * The current scope plays no part. The walk skips the
  * variable of a binder, a parameter and a call frame's activation, as a free
  * name does (`freeNameBindingAndScope()`), and an operator definition that a
  * temporary scope lends (`markBorrowedOperator()`).
@@ -920,20 +824,7 @@ export function homeChainBinding(
     if (s === refusedIn?.parent) return first ?? { def: own, scope: undefined };
     const found = s.bindings.get(name);
     if (found === undefined) continue;
-    if (found === own) {
-      // Skip both the borrowed binding and the local it hides (let x = x).
-      if (
-        'value' in own &&
-        own.value._programVariable &&
-        !own.value.isConstant &&
-        blockInitializerFrames.has(s) &&
-        s.parent
-      ) {
-        s = s.parent;
-        continue;
-      }
-      return first ?? { def: own, scope: s };
-    }
+    if (found === own) return first ?? { def: own, scope: s };
     if (
       first === undefined &&
       !(BORROWED_OPERATOR_SCOPES.get(s)?.has(name) === true) &&
@@ -946,7 +837,10 @@ export function homeChainBinding(
     )
       first = { def: found, scope: s };
   }
-  if ('value' in own && keepsProgramConstant(own.value))
+  if (
+    programBindings.has(own) ||
+    ('value' in own && own.value._programVariable)
+  )
     return { def: own, scope: undefined };
   return first ?? { def: own, scope: undefined };
 }
@@ -1253,6 +1147,91 @@ function isLiftedPipeStage(stage: Expression): boolean {
   return !isSymbol(stage) && !isFunction(stage, 'Function');
 }
 
+/**
+ * `shadowed` with the names of `binds`, which the node `expr` binds, that are
+ * in scope in its operand `i`: the index of an iterator clause shadows its own
+ * clause and the later ones (each clause of `Sum` and `Product`), and not the
+ * collection or the guard of an earlier clause, nor a bound of its own clause
+ * in the flat spelling (`DeclaredBinders.flatBounds`). There the name denotes the
+ * enclosing binding.
+ *
+ * `binders` is the clause ordering of `expr`. A name that it does not list (a
+ * local of a `Block`) shadows every operand; when the scope of `expr` holds the
+ * name, it ends where that scope ends (`DeclaredBinders.scopeEnd`).
+ */
+export function shadowedInOperand(
+  expr: Expression,
+  i: number,
+  binds: readonly string[],
+  binders: DeclaredBinders | undefined,
+  shadowed: ReadonlySet<string> | undefined
+): ReadonlySet<string> | undefined {
+  if (binds.length === 0) return shadowed;
+  let here = binds;
+  if (binders !== undefined) {
+    const isAfterScope =
+      binders.scopeEnd !== undefined && i >= binders.scopeEnd;
+    here = binds.filter((name) =>
+      binders.visibleFrom.has(name)
+        ? binderBoundAt(binders, name, i)
+        : !isAfterScope || !expr.localScope?.bindings.has(name)
+    );
+  }
+  if (here.length === 0) return shadowed;
+  return new Set(shadowed ? [...shadowed, ...here] : here);
+}
+
+/**
+ * The rewrite of the operand `op` (the operand `i` of `expr`) when a part of it
+ * is in another scope than the rest, or when it has names of its own;
+ * `undefined` when the names shadowed in the whole operand are `inner`. `outer`
+ * holds the names shadowed around `expr`.
+ *
+ * - The bounds of a clause and the domain of a set-builder are outside the scope
+ *   of the variable (`outsidePartsAt()`).
+ * - With `ruleWildcards`, the wildcards of the pattern of a `Rule` shadow its
+ *   replacement.
+ * - A stage of a `Pipe` that `pipeStep()` lifts to a literal takes its slots
+ *   (`_`, `_1`…`_9`) from the piped value (`freeAnonymousSlots()`): a slot there
+ *   is never the parameter of an enclosing literal, also when the stage is held
+ *   and its slots carry no binding.
+ *
+ * Every walk that replaces variables of a call by their values uses it
+ * (`rewriteWithBinders()`, `snapshotRunVariables()`), so that they agree on
+ * which name is a variable of the call.
+ */
+export function rewriteOperandWithOwnScope(
+  expr: Expression & FunctionInterface,
+  i: number,
+  op: Expression,
+  {
+    binders,
+    ruleWildcards,
+  }: {
+    binders: DeclaredBinders | undefined;
+    ruleWildcards?: boolean;
+  },
+  outer: ReadonlySet<string> | undefined,
+  inner: ReadonlySet<string> | undefined,
+  rewrite: (o: Expression, s: ReadonlySet<string> | undefined) => Expression
+): Expression | undefined {
+  const withNames = (names: Iterable<string>) =>
+    new Set([...(inner ?? []), ...names]);
+  const parts = outsidePartsAt(expr, i, binders);
+  if (parts !== undefined)
+    return mapOperandParts(op, parts, outer, inner, rewrite);
+  if (i !== 1) return undefined;
+  if (ruleWildcards && isLibraryOperator(expr, 'Rule'))
+    return rewrite(op, withNames(ruleWildcardNames(expr.op1)));
+  if (
+    expr.nops === 2 &&
+    isLibraryOperator(expr, 'Pipe') &&
+    isLiftedPipeStage(op)
+  )
+    return rewrite(op, withNames(ANONYMOUS_SLOT_NAMES));
+  return undefined;
+}
+
 /** Called by `rewriteWithBinders()` with each function node that the walk
  * copied, its copy, and the names shadowed at the node. It is not called for a
  * node that `visitBinder` replaced. */
@@ -1347,16 +1326,7 @@ export function rewriteWithBinders(
     node: Expression,
     names: readonly string[]
   ) => readonly string[],
-  // When true, the variables of a set-builder (`setBuilderVariables()`,
-  // `binding-sites.ts`) shadow the walk into both operands of the `Set`,
-  // except the domains of its memberships, which read the enclosing scope:
-  // in `Set(2k, Element(k, Range(1, k)))`, the `k` of the body is the
-  // variable, and the `k` of the upper bound is the enclosing `k`. A `Set`
-  // has no scope, so its canonical variable has the binding of the
-  // enclosing `k`, and the walks that re-point the occurrences of a binding
-  // (`rebindParameters`) must still reach it: those walks leave this false.
   options?: {
-    setBuilders?: boolean;
     // Closing a value over a frame substitutes only active reads in
     // quotations. Structural rewrites still reach all syntax.
     capture?: boolean;
@@ -1483,29 +1453,8 @@ export function rewriteWithBinders(
       binds.length > 0
         ? declaredBinders(expr, held ? 'pre' : 'post')
         : undefined;
-    const shadowedIn = (i: number): ReadonlySet<string> | undefined => {
-      if (binds.length === 0) return shadowed;
-      let here =
-        binders === undefined
-          ? binds
-          : boundVariableNamesInOperand(expr, i, binders);
-      // A name that `bindsNames` adds shadows every operand, except a name
-      // that the clause ordering of the node lists (the index of a clause
-      // of a held `Sum`): it shadows the operands where it is in scope
-      // only, as a name of the scope does.
-      if (here !== binds && binds !== allBinds)
-        here = [
-          ...here.filter((name) => binds.includes(name)),
-          ...binds.filter(
-            (name) =>
-              !allBinds.includes(name) &&
-              (!binders?.visibleFrom.has(name) ||
-                binderBoundAt(binders, name, i))
-          ),
-        ];
-      if (here.length === 0) return shadowed;
-      return new Set(shadowed ? [...shadowed, ...here] : here);
-    };
+    const shadowedIn = (i: number) =>
+      shadowedInOperand(expr, i, binds, binders, shadowed);
 
     const rewrite = (
       o: Expression,
@@ -1522,11 +1471,6 @@ export function rewriteWithBinders(
         bindsNames,
         options
       );
-    // A call of a user function named `Set` binds nothing.
-    const builder =
-      options?.setBuilders && !skipRootBinds && isLibraryOperator(expr, 'Set')
-        ? setBuilderVariables(expr)
-        : undefined;
     const ops = expr.ops;
     const next = ops.map((op, i) => {
       if (isLiteralUnitOperand(expr, i, op)) return op;
@@ -1535,8 +1479,13 @@ export function rewriteWithBinders(
           expr,
           i,
           op,
-          (request) => {
-            const next = rewrite(request, shadowed);
+          (request, bound = []) => {
+            const next = rewrite(
+              pendingFormula(expr) ? canonicalRequest(request, bound) : request,
+              bound.length === 0
+                ? shadowed
+                : new Set([...(shadowed ?? []), ...bound])
+            );
             return pendingFormula(expr)
               ? captureFormulaRequest(request, next)
               : next;
@@ -1550,43 +1499,19 @@ export function rewriteWithBinders(
             )
         );
         if (quoted !== undefined) return quoted;
-        if (i === 1 && isLibraryOperator(expr, 'Rule'))
-          return rewrite(
-            op,
-            new Set([...(shadowed ?? []), ...ruleWildcardNames(expr.op1)])
-          );
       }
-      if (builder !== undefined) {
-        const outer = shadowedIn(i);
-        return rewriteOutsidePaths(
+      const inner = shadowedIn(i);
+      return (
+        rewriteOperandWithOwnScope(
+          expr,
+          i,
           op,
-          builder.domains.filter((p) => p[0] === i).map((p) => p.slice(1)),
-          new Set([...(outer ?? []), ...builder.names]),
-          outer,
+          { binders, ruleWildcards: options?.capture },
+          shadowed,
+          inner,
           rewrite
-        );
-      }
-      // The bounds of a `Limits` clause and the collection of an `Element`
-      // clause are outside the scope of the clause's own index
-      // (`ownIndexClause()`, `binding-sites.ts`).
-      const own = ownIndexClauseAt(expr, i, binders);
-      if (own !== undefined)
-        return mapOwnIndexClause(op, own, shadowed, shadowedIn(i), rewrite);
-      // A stage of a `Pipe` that `pipeStep()` lifts to a literal takes its
-      // slots (`_`, `_1`…`_9`) from the piped value (`freeAnonymousSlots()`):
-      // a slot there is never the parameter of an enclosing literal, also
-      // when the stage is held and its slots carry no binding.
-      if (
-        i === 1 &&
-        expr.nops === 2 &&
-        isLibraryOperator(expr, 'Pipe') &&
-        isLiftedPipeStage(op)
-      )
-        return rewrite(
-          op,
-          new Set([...(shadowedIn(i) ?? []), ...ANONYMOUS_SLOT_NAMES])
-        );
-      return rewrite(op, shadowedIn(i));
+        ) ?? rewrite(op, inner)
+      );
     });
     const replaced = visitApplication?.(expr, next, shadowed);
     if (replaced !== undefined) result = replaced;
@@ -1672,42 +1597,6 @@ export function rewriteWithBinders(
     byShadowing.set(memoKey, result);
   }
   return result;
-}
-
-/**
- * `rewrite` applied to `x` with the shadowed names `inner`, except at the
- * nodes that `paths` names (relative to `x`), which take `outer`: the
- * domains of the memberships of a set-builder, which read the enclosing
- * scope. A node on a path is rebuilt in its own form, as
- * `mapOwnIndexClause()` rebuilds a clause: a canonical node is not
- * canonicalized again outside the scope of the `Set`.
- */
-function rewriteOutsidePaths(
-  x: Expression,
-  paths: readonly (readonly number[])[],
-  inner: ReadonlySet<string>,
-  outer: ReadonlySet<string> | undefined,
-  rewrite: (o: Expression, s: ReadonlySet<string> | undefined) => Expression
-): Expression {
-  if (paths.some((p) => p.length === 0)) return rewrite(x, outer);
-  if (paths.length === 0 || !isFunction(x)) return rewrite(x, inner);
-  const ops = x.ops;
-  const next = ops.map((o, j) =>
-    rewriteOutsidePaths(
-      o,
-      paths.filter((p) => p[0] === j).map((p) => p.slice(1)),
-      inner,
-      outer,
-      rewrite
-    )
-  );
-  if (next.every((o, j) => o === ops[j])) return x;
-  const ce = x.engine;
-  return x.isCanonical
-    ? ce._fn(x.operator, next)
-    : ce.function(x.operator, next, {
-        form: x.isStructural ? 'structural' : 'raw',
-      });
 }
 
 /**

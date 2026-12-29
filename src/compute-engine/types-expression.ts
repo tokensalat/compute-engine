@@ -2825,13 +2825,10 @@ export interface Expression {
    * the interior/exterior classification.
    *
    * Notes:
-   * - CE canonical form normalizes `GreaterEqual(a, b)` to `LessEqual(b, a)`
-   *   (and similarly `Greater` to `Less`). Callers using `toSignedFunction()`
-   *   on canonicalized parsed expressions will see `LessEqual`/`Less` rather
-   *   than `GreaterEqual`/`Greater`. The signed-function semantics are
-   *   preserved through the normalization. The `GreaterEqual`/`Greater`
-   *   branches handle non-canonical expressions constructed via
-   *   `ce.expr(['GreaterEqual', ...])`.
+   * - Canonicalization reverses a pure `GreaterEqual(a, b)` to
+   *   `LessEqual(b, a)` and similarly for `Greater`. A comparison with
+   *   possible effects keeps its direction. Both spellings give the
+   *   same signed function.
    * - For chained relations with more than two operands (e.g.
    *   `Less(a, b, c)` from `a < b < c`), only the first pair is used.
    *   The result is the signed function for the first sub-relation only;
@@ -2872,8 +2869,13 @@ export interface Expression {
    * Evaluating an impure expression may return a varying value, and may have
    * some side effects such as adjusting symbol assumptions.
    *
+   * The calculation is exact: a result with no exact value stays symbolic
+   * (`ln(2)`). A float in the expression makes the values that depend on it
+   * floats.
+   *
    * To perform approximate calculations, use `expr.N()` instead,
-   * or call with `options.numericApproximation` to `true`.
+   * or call with `options.numericApproximation` to `true`. To calculate exactly
+   * and round only the result, use `expr.evaluate().N()`.
    *
    * It is possible that the result of `expr.evaluate()` may be the same as
    * `expr.simplify()`.
@@ -2920,6 +2922,11 @@ export interface Expression {
    *
    * The calculations are performed according to the
    * `precision` property of the `ComputeEngine`.
+   *
+   * Intermediate values may be rounded. When the result depends on a rounding
+   * function or a comparison (`Floor`, `Less`), use `this.evaluate().N()`: it
+   * calculates exactly first, and rounds only the result. This can be much
+   * slower. In an expression, write `["N", ["Evaluate", expr]]`.
    *
    * To only perform exact calculations, use `this.evaluate()` instead.
    *
@@ -3210,7 +3217,7 @@ export interface Expression {
    * `3 ln(x−1)`, which differ at `x = 1/2`, are `undefined`. Another domain
    * (`x ≠ 0`, `x > −1`, `x > y`) is not used. A `true` needs agreement at
    * 20 or more points of the domain, and the random points are in
-   * [0, 1000]: a domain that holds few of them (`real<0..2>`, `0 < x < 1`,
+   * `[0, 1000]`. A domain that holds few of them (`real<0..2>`, `0 < x < 1`,
    * `x > 2000`) gives `undefined`.
    *
    * This is the API counterpart of the `IdenticallyEqual` operator (`\equiv`
