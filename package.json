@@ -1,5 +1,5 @@
 {
-  "version": "0.238.0-sumeral.5",
+  "version": "0.238.0-sumeral.6",
   "scripts": {
     "agent:status": "node scripts/agent-status.mjs",
     "doctor": "node scripts/doctor.mjs",
