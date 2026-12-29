@@ -17714,6 +17714,19 @@ Evaluation context specialized to this engine/runtime model.
 
 ### Expression {#expression-5}
 
+A boxed mathematical expression. Use `ce.expr()` for MathJSON and
+`ce.parse()` for LaTeX. Both return canonical expressions by default.
+For example, `ce.expr(["Divide", 10, 20])` gives `1/2`. Pass
+`{ form: 'raw' }` to keep the original operands and operator.
+
+Canonicalization binds names to definitions, puts operands in canonical
+order where appropriate and simplifies literals. Use `evaluate()` to
+compute a value with the current bindings or `N()` for an approximation.
+
+On a canonical expression, `add()` and `mul()` each take one argument.
+Chain calls to combine several terms, as in `ce.Zero.add(1).add(2).add(3)`.
+These methods can simplify arithmetic without evaluating symbolic operands.
+
 #### Function Expression
 
 <MemberCard>
@@ -19137,16 +19150,9 @@ that scope, so a binder's bound variables go on denoting the binder's own
 bindings — including for a binder nested inside another one, whose scope
 chain would otherwise no longer reach the outer binder's index.
 
-If `options.canonical` is not set, the result is canonical if `this`
-is canonical.
-
-:::info[Note]
-Applicable to canonical and non-canonical expressions.
-
-If this is a function, an empty substitution is given, and the computed value of `canonical`
-does not differ from that of this expr.: then a call this method is analagous to requesting a
-*clone*.
-:::
+Both canonical and non-canonical expressions support substitution.
+By default, a canonical expression gives a canonical result.
+If nothing changes, `subs({})` can return the original expression.
 
 ####### sub
 
@@ -19615,8 +19621,13 @@ and has no side effects.
 Evaluating an impure expression may return a varying value, and may have
 some side effects such as adjusting symbol assumptions.
 
+The calculation is exact: a result with no exact value stays symbolic
+(`ln(2)`). A float in the expression makes the values that depend on it
+floats.
+
 To perform approximate calculations, use `expr.N()` instead,
-or call with `options.numericApproximation` to `true`.
+or call with `options.numericApproximation` to `true`. To calculate exactly
+and round only the result, use `expr.evaluate().N()`.
 
 It is possible that the result of `expr.evaluate()` may be the same as
 `expr.simplify()`.
@@ -19685,6 +19696,11 @@ are performed.
 
 The calculations are performed according to the
 `precision` property of the `ComputeEngine`.
+
+Intermediate values may be rounded. When the result depends on a rounding
+function or a comparison (`Floor`, `Less`), use `this.evaluate().N()`: it
+calculates exactly first, and rounds only the result. This can be much
+slower. In an expression, write `["N", ["Evaluate", expr]]`.
 
 To only perform exact calculations, use `this.evaluate()` instead.
 

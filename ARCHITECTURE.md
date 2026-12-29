@@ -280,6 +280,35 @@ with `g` declared as above and holding `(x, k) => x * k`, `Map(g, [1])` is
 application of the literal, and `((f) => Map(f, [1]))(g)` is a
 `callback-arity` error.
 
+### An early answer holds later
+
+**While a name has no value, an evaluation gives a result only when the result is
+right for every value that the name can take. Otherwise the expression stays
+unevaluated.** Evaluating early and then giving the name its value agrees with giving
+the value first.
+
+- A name with no declared type stands for an ordinary number that does not depend on
+  the other names. The points where a formula has no value do not count: `x/x` is `1`.
+  The conventions of the next section follow from this.
+- A declared type says which values are possible. `any` and `number | matrix` admit a
+  matrix, so a rule for numbers alone does not apply.
+- `NaN` is a result. It says that there is no value, not that a value is not known yet.
+- An evaluation that has started an effect (a random draw, an assignment, `print`) is
+  not repeated. It reports what it could not decide.
+- A limit on size, depth or time can also leave an expression unevaluated.
+- A search and an operator that removes duplicates follow the rule as a comparison
+  does. While `c` has no value, `IndexOf([c, 7], 3)`, `Unique([c, 3])` and
+  `Element(3, [c, 7])` stay unevaluated, and `IndexOf([3, c], 3)` is `1`. The shared
+  test is `mayBecomeSame()` (`collection-utils.ts`).
+
+| Program, evaluated before the name has a value | Today | By the rule | Issue |
+| --- | --- | --- | --- |
+| `[filter([1, 2, 3], x => x <= n), 1]` | `[[], 1]` for good | the filter stays, as it does outside a list | CE-5331 |
+| `Y / Y`, `0 / Y` and `simplify(Y - Y)`, with `Y: any` | `1`, `0`, `0` | unevaluated | CE-4707 |
+
+Stated on 2026-12-28. The last row changes `docs/SIMPLIFY.md`, "Undefined points and
+collections", when it is implemented.
+
 ### Generic-symbol conventions at canonicalization
 
 Canonicalization applies a small set of algebraic folds to **generic**
@@ -531,17 +560,14 @@ evaluation, what matters is whether the operator **binds** a variable:
   sites with the `bound` and `clause` roles of the `operands` handler of
   their definition — see `docs/SCOPING-MODEL.md`. `Minimize`/`Maximize`,
   once listed here, have no library definition and would be a new feature.)
-  That variable is shielded from
-  any same-named global assignment for the whole operation, **including in the
-  result**: with `x := 5`, `D(x², x)` is `2x` and `Integrate(x², x)` is `x³/3`,
-  both left in terms of the still-symbolic `x`. Symbolic `D`, `Integrate`,
-  `Limit`, `Series`, `JacobianMatrix`, `Solve` and `NSolve` take a stored
-  formula from a single name. Ordinary function parameters supply their
-  argument values even inside compound formulas. Other coefficients keep
-  their names. With `a := 3`, `D(a·x², x)` gives `2a·x`. Write
-  `D(Evaluate(a)·x², x)` for `6x`. The caller supplies values before
-  binding. A written variable takes precedence, so with `x := 5`,
-  `D(x, x)` gives `1` and `Solve(x, x)` gives `[0]`.
+  The value of that variable outside is not read in the body, and the other names
+  of the body have their value: with `a := 3`, `D(a·x², x)` is `6x`. A parameter, an
+  index and a quantified variable are separate from an `x` in the value of another
+  name. The variable that `D`, `Integrate`, `Limit`, `Series` or `Solve` names is that
+  name: with `G := x²`, `D(G, x)` is `2x`. The rule is in
+  [Operators that expect a function](docs/SCOPING-MODEL.md#operators-that-expect-a-function),
+  with what the engine does not follow yet. An expression with no named variable is a
+  function: `D(x²)` is `x ↦ 2x`.
 - **Non-binder operators** such as `Together`, `Expand`, `Factor` and
   `Simplify` introduce no bindings. Free names in operands they evaluate
   read their values. `Together(1/x + a/x²)` with those assignments is `8/25`.
@@ -1511,18 +1537,6 @@ semantics:
   `Union`…) use `isSameValue()` (`boxed-expression/same-value.ts`), and `Same`
   uses `sameValue()` (`boxed-expression/compare.ts`): both read two such numbers
   as two values.
-- **A search does not wait for a variable to get a value** (user decision
-  2026-12-28). In `IndexOf`, `Count`, `Contains`, `Unique` and `Tally`, a variable
-  with no value is a different expression from every other one, so the answer is
-  final. With `c` that has no value, `IndexOf([c, 7], 3)` is `0`, and that result
-  stays `0` after `c = 3`. The purpose is that a search over symbols answers:
-  `IndexOf([a, b], b)` is `2`, although `a` can get the value of `b`. A program
-  that needs the answer for the value of `c` assigns `c` before the search.
-  Two cases wait. `Element` and `NotElement` ask a mathematical question, so
-  `Element(3, [c, 7])` stays unevaluated (`searchMayStillMatch()`,
-  `collection-utils.ts`). A value searched for that holds an `If` or a `Which`
-  whose condition is not decided keeps the search unevaluated
-  (`holdsConditionalValue()`).
 
 - **`.is(v, tolerance?)`** — Smart check for external API use. Symmetric:
   `a.is(b)` always equals `b.is(a)`. Tries `.isSame()` first; if that fails and

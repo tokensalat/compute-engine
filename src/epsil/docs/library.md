@@ -634,7 +634,7 @@ The [Calculus reference](/epsil/reference/calculus/) has the full description an
 | — | `D` | `(expression, variables: symbol*) -> expression` | Differentiate a formula with respect to one or more variables. |
 | `dSolve` | `DSolve` | `(equation: expression, dependent: symbol, variable: symbol) -> expression` | Solve a differential equation symbolically. |
 | `derivative` | `Derivative` | `(function, order: integer<0..>*) -> function` | Derivative operator that returns a derivative function. |
-| `integrate` | `Integrate` | `(function, limits+) -> list<tuple> \| number \| tensor \| tuple` | Integrate a formula with respect to the named variable. |
+| `integrate` | `Integrate` | `(function, limits*) -> function \| list<tuple> \| number \| tensor \| tuple` | Integrate a formula with respect to the named variable. |
 | `interpolatingFunction` | `InterpolatingFunction` | `(list<any>, number?) -> number` | Piecewise-quartic dense-output interpolant of a numeric ODE solution (produced by `ndSolveFunction`). |
 | `jacobianMatrix` | `JacobianMatrix` | `(fs: any, variables: any?) -> value` | JacobianMatrix(fs, variables): the matrix of partial derivatives ∂fᵢ/∂xⱼ, one row per function and one column per variable. |
 | `limit` | `Limit` | `(function, point: number, direction: number?) -> number` | Limit of a function. |
@@ -650,7 +650,7 @@ The [Calculus reference](/epsil/reference/calculus/) has the full description an
 | `realLineContour` | `RealLineContour` | `(principalValue: boolean?) -> expression` | The real axis from minus infinity to infinity. |
 | `rectangleContour` | `RectangleContour` | `(lowerLeft: complex, upperRight: complex, orientation: integer?) -> expression` | Closed rectangle: lower-left and upper-right complex corners, optional orientation (+1 or -1). |
 | `residue` | `Residue` | `(expression, variable: symbol, point: value) -> number` | Residue of a function at a point (the coefficient of (x-a)⁻¹ in its Laurent expansion) |
-| `series` | `Series` | `(expression, variable: symbol?, point: value?, order: number?) -> number` | Taylor series expansion of an expression about a point (or an asymptotic expansion at ±∞), including Laurent, Puiseux (fractional-power), and log-aware expansions at poles and branch points. |
+| `series` | `Series` | `(expression, variable: symbol?, point: value?, order: number?) -> function \| number` | Taylor series expansion of an expression about a point (or an asymptotic expansion at ±∞), including Laurent, Puiseux (fractional-power), and log-aware expansions at poles and branch points. |
 
 ## Polynomials
 

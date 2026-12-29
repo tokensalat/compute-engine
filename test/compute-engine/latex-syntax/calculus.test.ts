@@ -219,16 +219,8 @@ describe('INDEFINITE INTEGRAL', () => {
     ],
     [
       '\\int (x dx) - 1',
-      [
-        'Subtract',
-        ['Integrate', ['Delimiter', 'x'], 'x'],
-        1,
-      ],
-      [
-        'Add',
-        ['Integrate', 'x', ['Limits', 'x', 'Nothing', 'Nothing']],
-        -1,
-      ],
+      ['Subtract', ['Integrate', ['Delimiter', 'x'], 'x'], 1],
+      ['Add', ['Integrate', 'x', ['Limits', 'x', 'Nothing', 'Nothing']], -1],
     ],
     [
       '\\int (a+b) + \\frac{x\\,dx}{2} + 1',
@@ -454,45 +446,26 @@ describe('ORDER OF THE LIMITS OF A MULTIPLE INTEGRAL', () => {
     expect(ce.parse(expr.latex).evaluate().toString()).toBe('1/2');
   });
 
-  test('the plain-text form of an integral with no limit names the parameters of its integrand', () => {
-    // The plain-text form writes a differential for each parameter,
-    // innermost (the last parameter) first, as it does for limits without a
-    // variable.
-    expect(
-      ce.box(['Integrate', ['Function', ['Square', 'x'], 'x']]).toString()
-    ).toBe('int(x^2 dx)');
-    expect(
-      ce
-        .box(['Integrate', ['Function', ['Multiply', 'x', 'y'], 'x', 'y']])
-        .toString()
-    ).toBe('int(x * y dy  dx)');
+  // The integral of a function has no differential: it names no variable.
+  test.each<[any, string, string]>([
+    [
+      ['Function', ['Block', ['Power', 'x', 2]], 'x'],
+      'Integrate((x) => x^2)',
+      '\\operatorname{Integrate}(x\\mapsto x^2)',
+    ],
+    [
+      ['Function', ['Block', ['Multiply', 'x', 'y']], 'x', 'y'],
+      'Integrate((x, y) => x * y)',
+      '\\operatorname{Integrate}((x, y)\\mapsto xy)',
+    ],
+  ])('the integral of a function: %j', (f, text, latex) => {
+    const expr = ce.box(['Integrate', f]);
+    expect(expr.toString()).toBe(text);
+    expect(expr.latex).toBe(latex);
+    expect(ce.parse(expr.latex).json).toEqual(expr.json);
   });
 
-  test('the LaTeX of an integral with no limit names the parameters of its integrand', () => {
-    // One integral sign and one differential for each parameter, innermost
-    // (the last parameter) first, so that a parse of the LaTeX gets the
-    // variables back.
-    const single = ce.box(['Integrate', ['Function', ['Square', 'x'], 'x']]);
-    expect(single.latex).toMatchInlineSnapshot(
-      `\\int\\!x^2\\, \\differentialD x`
-    );
-    expect(JSON.stringify(ce.parse(single.latex).json)).toBe(
-      '["Integrate",["Function",["Block",["Power","x",2]],"x"],["Limits","x","Nothing","Nothing"]]'
-    );
-
-    const double = ce.box([
-      'Integrate',
-      ['Function', ['Multiply', 'x', 'y'], 'x', 'y'],
-    ]);
-    expect(double.latex).toMatchInlineSnapshot(
-      `\\iint\\!xy\\, \\differentialD y \\differentialD x`
-    );
-    expect(JSON.stringify(ce.parse(double.latex).json)).toBe(
-      '["Integrate",["Function",["Block",["Multiply","x","y"]],"x","y"],["Limits","x","Nothing","Nothing"],["Limits","y","Nothing","Nothing"]]'
-    );
-
-    // A function name as integrand has no parameter: one sign and no
-    // differential.
+  test('the name of a function as the integrand', () => {
     expect(ce.box(['Integrate', 'Sin']).latex).toMatchInlineSnapshot(
       `\\int\\!\\sin`
     );
@@ -516,9 +489,9 @@ describe('ORDER OF THE LIMITS OF A MULTIPLE INTEGRAL', () => {
     // `\iint` carries one set of bounds, which go with the outer integral
     // over `y`; the inner integral over `x` has no bounds. With the other
     // order the value would be `1/4 * y^2`.
-    expect(
-      ce.parse('\\iint_0^1 xy\\,dx\\,dy').evaluate().toString()
-    ).toBe('1/4 * x^2');
+    expect(ce.parse('\\iint_0^1 xy\\,dx\\,dy').evaluate().toString()).toBe(
+      '1/4 * x^2'
+    );
   });
 });
 
@@ -536,9 +509,9 @@ describe('DIFFERENTIALS IN THE NUMERATOR OF A MULTIPLE INTEGRAL', () => {
       'y',
       'x',
     ]);
-    expect(
-      ce.parse('\\iint \\frac{dx\\,dy}{xy}').evaluate().toString()
-    ).toBe('ln(|x|) * ln(|y|)');
+    expect(ce.parse('\\iint \\frac{dx\\,dy}{xy}').evaluate().toString()).toBe(
+      'ln(|x|) * ln(|y|)'
+    );
     // A space after the last differential, or before the first one
     expect(raw('\\int_1^2 \\frac{dx\\,}{x}')).toEqual([
       'Integrate',
@@ -555,9 +528,9 @@ describe('DIFFERENTIALS IN THE NUMERATOR OF A MULTIPLE INTEGRAL', () => {
       'y',
       'x',
     ]);
-    expect(
-      ce.parse('\\iint (x\\,dx\\,dy)').evaluate().toString()
-    ).toBe('1/2 * y * x^2');
+    expect(ce.parse('\\iint (x\\,dx\\,dy)').evaluate().toString()).toBe(
+      '1/2 * y * x^2'
+    );
   });
 
   test('consecutive signs: each sign takes one differential', () => {
@@ -580,10 +553,7 @@ describe('DIFFERENTIALS IN THE NUMERATOR OF A MULTIPLE INTEGRAL', () => {
     // The bounds of each sign go with its own variable: x from 3 to 4, y
     // from 1 to 2
     expect(
-      ce
-        .parse('\\int_1^2\\int_3^4 \\frac{dx\\,dy}{x^2y}')
-        .evaluate()
-        .toString()
+      ce.parse('\\int_1^2\\int_3^4 \\frac{dx\\,dy}{x^2y}').evaluate().toString()
     ).toBe('1/12 * ln(2)');
   });
 
@@ -595,10 +565,7 @@ describe('DIFFERENTIALS IN THE NUMERATOR OF A MULTIPLE INTEGRAL', () => {
         .toString()
     ).toBe('9');
     expect(
-      ce
-        .parse('\\int_0^1\\int_0^2 2\\frac{dx\\,dy}{x+1}')
-        .evaluate()
-        .toString()
+      ce.parse('\\int_0^1\\int_0^2 2\\frac{dx\\,dy}{x+1}').evaluate().toString()
     ).toBe('2ln(3)');
   });
 
@@ -729,10 +696,16 @@ describe('DIFFERENTIALS IN THE NUMERATOR OF A MULTIPLE INTEGRAL', () => {
       '\\int_0^1 7-\\int_1^2 1+\\int_3^4 \\frac{1}{xyz}\\,dx\\,dy\\,dz'
     );
     expect(
-      ce.parse('\\int_1^2 1+\\int_3^4 \\frac{dx\\,dy}{xy}').evaluate().toString()
+      ce
+        .parse('\\int_1^2 1+\\int_3^4 \\frac{dx\\,dy}{xy}')
+        .evaluate()
+        .toString()
     ).toBe('1 + 2ln(2)^2 - ln(2) * ln(3)');
     expect(
-      ce.parse('\\int_1^2 1-\\int_3^4 \\frac{dx\\,dy}{xy}').evaluate().toString()
+      ce
+        .parse('\\int_1^2 1-\\int_3^4 \\frac{dx\\,dy}{xy}')
+        .evaluate()
+        .toString()
     ).toBe('1 - 2ln(2)^2 + ln(2) * ln(3)');
   });
 
@@ -857,9 +830,9 @@ describe('DIFFERENTIALS IN THE NUMERATOR OF A MULTIPLE INTEGRAL', () => {
     expect(
       ce.parse('2\\int_0^1 \\frac{dx}{1+x^2} + 1').evaluate().toString()
     ).toBe('1 + 1/2 * pi');
-    expect(
-      ce.parse('-\\int_3^4 \\frac{dx}{x} + 5').evaluate().toString()
-    ).toBe('5 - 2ln(2) + ln(3)');
+    expect(ce.parse('-\\int_3^4 \\frac{dx}{x} + 5').evaluate().toString()).toBe(
+      '5 - 2ln(2) + ln(3)'
+    );
     expect(
       ce.parse('1-\\int_3^4 \\frac{dx}{x} + 5').evaluate().toString()
     ).toBe('6 - 2ln(2) + ln(3)');
@@ -983,7 +956,9 @@ describe('THE DIFFERENTIAL OF AN INTEGRAL AFTER THE BODY OF A BIG OPERATOR', () 
     // parentheses, the sum is at the top level of the body
     expect(value('\\int_0^1 x \\times \\sum_{k=1}^{3} k \\, dx')).toBe('3');
     expect(value('\\int_0^1 1 - 2\\sum_{k=1}^{3} k x \\, dx')).toBe('-5');
-    expect(value('\\int_0^1 \\frac{1}{2}\\sum_{k=1}^{3} k x \\, dx')).toBe('3/2');
+    expect(value('\\int_0^1 \\frac{1}{2}\\sum_{k=1}^{3} k x \\, dx')).toBe(
+      '3/2'
+    );
     expect(value('\\int_0^1 \\cos x \\sum_{k=1}^{3} k \\, dx')).toBe(
       '1/6 * sin(6)'
     );
@@ -1019,11 +994,7 @@ describe('THE DIFFERENTIAL OF AN INTEGRAL AFTER THE BODY OF A BIG OPERATOR', () 
       'Integrate',
       [
         'Sum',
-        [
-          'Sum',
-          ['InvisibleOperator', 'i', 'j', 'x'],
-          ['Tuple', 'j', 1, 2],
-        ],
+        ['Sum', ['InvisibleOperator', 'i', 'j', 'x'], ['Tuple', 'j', 1, 2]],
         ['Tuple', 'i', 1, 2],
       ],
       ['Tuple', 'x', 0, 1],
@@ -1162,9 +1133,7 @@ describe('THE DIFFERENTIAL OF AN INTEGRAL AFTER THE BODY OF A BIG OPERATOR', () 
   });
 
   test('a sum in a group of the body keeps a d before a variable as a factor', () => {
-    expect(
-      raw('\\int_0^1 \\left(\\sum_{k=1}^{3} d x k\\right) dx')
-    ).toEqual([
+    expect(raw('\\int_0^1 \\left(\\sum_{k=1}^{3} d x k\\right) dx')).toEqual([
       'Integrate',
       [
         'Delimiter',
@@ -1444,11 +1413,8 @@ describe('THE DIFFERENTIAL OF AN INTEGRAL AFTER THE BODY OF A BIG OPERATOR', () 
     const numeric = (latex: string) => engine.parse(latex).N().re.toFixed(6);
     const limitOfNX = [
       'Limit',
-      [
-        'Function',
-        ['Divide', ['InvisibleOperator', 'n', 'x'], ['Add', 'n', 1]],
-        'n',
-      ],
+      ['Divide', ['InvisibleOperator', 'n', 'x'], ['Add', 'n', 1]],
+      'n',
       'PositiveInfinity',
     ];
     const limit = '\\int_0^1 \\lim_{n\\to\\infty} \\frac{n x}{n+1} \\, dx';
@@ -1513,11 +1479,8 @@ describe('THE DIFFERENTIAL OF AN INTEGRAL AFTER THE BODY OF A BIG OPERATOR', () 
     // Outside an integral, the body reads the `d` and the `x`
     expect(raw('\\lim_{n\\to\\infty} \\frac{n}{n+1} dx')).toEqual([
       'Limit',
-      [
-        'Function',
-        ['InvisibleOperator', ['Divide', 'n', ['Add', 'n', 1]], 'd', 'x'],
-        'n',
-      ],
+      ['InvisibleOperator', ['Divide', 'n', ['Add', 'n', 1]], 'd', 'x'],
+      'n',
       'PositiveInfinity',
     ]);
     expect(raw('\\operatorname{max}_{k\\in\\{1,2,3\\}} k x \\, dx')).toEqual([
@@ -1537,7 +1500,8 @@ describe('THE DIFFERENTIAL OF AN INTEGRAL AFTER THE BODY OF A BIG OPERATOR', () 
       'Integrate',
       [
         'Limit',
-        ['Function', ['InvisibleOperator', 'd', ['Power', 'x', 'n']], 'n'],
+        ['InvisibleOperator', 'd', ['Power', 'x', 'n']],
+        'n',
         'PositiveInfinity',
       ],
       ['Tuple', 'x', 0, 1],
@@ -2061,7 +2025,7 @@ describe('PARTIAL DERIVATIVE NOTATION (∂)', () => {
     // as it is, instead of `n` copies of the variable. An order of 1000 is
     // still written as copies.
     const raw = (latex: string) => ce.parse(latex, { form: 'raw' }).json;
-    const pair = (v: string, n: number | object) => ['Set', v, n];
+    const pair = (v: string, n: number | object) => ['List', v, n];
     expect(raw('\\partial_x^{1000000000} f')).toEqual([
       'D',
       'f',
@@ -2102,58 +2066,58 @@ describe('PARTIAL DERIVATIVE NOTATION (∂)', () => {
     // The canonical form keeps the pair: the derivative stays inert.
     expect(
       ce.parse('\\frac{d^{2000}}{dx^{2000}} \\sin(x)').evaluate().json
-    ).toEqual(['D', ['Sin', 'x'], ['Set', 'x', 2000]]);
+    ).toEqual(['D', ['Sin', 'x'], ['List', 'x', 2000]]);
   });
 
   test('an order pair that is not expanded keeps the derivative inert', () => {
     // A function symbol with a large order: the canonical form keeps the
     // pair, instead of an `expected-a-symbol` error.
-    expect(ce.box(['D', 'f', ['Set', 'x', 2000]]).json).toEqual([
+    expect(ce.box(['D', 'f', ['List', 'x', 2000]]).json).toEqual([
       'D',
       'f',
-      ['Set', 'x', 2000],
+      ['List', 'x', 2000],
     ]);
     const e = ce.parse('\\partial_x^{2000} f');
-    expect(e.json).toEqual(['D', 'f', ['Set', 'x', 2000]]);
-    expect(e.evaluate().json).toEqual(['D', 'f', ['Set', 'x', 2000]]);
+    expect(e.json).toEqual(['D', 'f', ['List', 'x', 2000]]);
+    expect(e.evaluate().json).toEqual(['D', ['f', 'x'], ['List', 'x', 2000]]);
   });
 
   test('a symbolic order is an order pair, not dropped', () => {
     const raw = (latex: string) => ce.parse(latex, { form: 'raw' }).json;
-    expect(raw('\\partial_x^{n} f')).toEqual(['D', 'f', ['Set', 'x', 'n']]);
+    expect(raw('\\partial_x^{n} f')).toEqual(['D', 'f', ['List', 'x', 'n']]);
     expect(raw('\\frac{\\partial^{n} f}{\\partial x}')).toEqual([
       'D',
       'f',
-      ['Set', 'x', 'n'],
+      ['List', 'x', 'n'],
     ]);
     expect(raw('\\frac{\\partial^{n} f}{\\partial x^{n}}')).toEqual([
       'D',
       'f',
-      ['Set', 'x', 'n'],
+      ['List', 'x', 'n'],
     ]);
     expect(raw('\\frac{\\partial^2 f}{\\partial x\\partial y^{n}}')).toEqual([
       'D',
       'f',
       'x',
-      ['Set', 'y', 'n'],
+      ['List', 'y', 'n'],
     ]);
     expect(raw('\\frac{\\partial^2 f}{\\partial^{n}x\\partial y}')).toEqual([
       'D',
       'f',
-      ['Set', 'x', 'n'],
+      ['List', 'x', 'n'],
       'y',
     ]);
     // The operand `f(x)` reads as a call or a product with the state of
     // the shared engine: only the order pair is checked.
     expect((raw('\\frac{d^n}{dx^n} f(x)') as unknown[])[2]).toEqual([
-      'Set',
+      'List',
       'x',
       'n',
     ]);
     // The derivative stays inert
     const e = ce.parse('\\partial_x^{n} {\\sin(x)}');
-    expect(e.json).toEqual(['D', ['Sin', 'x'], ['Set', 'x', 'n']]);
-    expect(e.evaluate().json).toEqual(['D', ['Sin', 'x'], ['Set', 'x', 'n']]);
+    expect(e.json).toEqual(['D', ['Sin', 'x'], ['List', 'x', 'n']]);
+    expect(e.evaluate().json).toEqual(['D', ['Sin', 'x'], ['List', 'x', 'n']]);
   });
 
   test('an order of 0 is no differentiation, a negative order is an error', () => {
@@ -2163,13 +2127,13 @@ describe('PARTIAL DERIVATIVE NOTATION (∂)', () => {
       'D',
       'f',
       'x',
-      ['Set', 'y', 0],
+      ['List', 'y', 0],
     ]);
     expect(raw('\\frac{\\partial^2 f}{\\partial x\\partial y^{-3}}')).toEqual([
       'D',
       'f',
       'x',
-      ['Set', 'y', ['Negate', 3]],
+      ['List', 'y', ['Negate', 3]],
     ]);
     // The canonical form removes a pair of order 0
     expect(
@@ -2195,21 +2159,21 @@ describe('PARTIAL DERIVATIVE NOTATION (∂)', () => {
     // An exact nonzero order is not zero, even when its double
     // approximation underflows to 0
     const tiny = ['Divide', 1, ['Power', 10, 400]];
-    const d = ce.box(['D', 'f', ['Set', 'x', tiny]]);
-    expect(d.json).toEqual(['D', 'f', ['Set', 'x', tiny]]);
+    const d = ce.box(['D', 'f', ['List', 'x', tiny]]);
+    expect(d.json).toEqual(['D', 'f', ['List', 'x', ce.box(tiny as any).json]]);
     expect(d.operator).toBe('D');
     expect(d.evaluate().operator).toBe('D');
     // A symbolic order keeps the pair, even when the symbol has the value
     // 0: canonicalization does not read the value of a symbol
     const ce2 = new ComputeEngine();
     ce2.assign('n', 0);
-    const e = ce2.box(['D', 'f', ['Set', 'x', 'n']]);
-    expect(e.json).toEqual(['D', 'f', ['Set', 'x', 'n']]);
+    const e = ce2.box(['D', 'f', ['List', 'x', 'n']]);
+    expect(e.json).toEqual(['D', 'f', ['List', 'x', 'n']]);
     // A non-integer literal order keeps the pair too
-    expect(ce.box(['D', 'f', ['Set', 'x', 2.5]]).json).toEqual([
+    expect(ce.box(['D', 'f', ['List', 'x', 2.5]]).json).toEqual([
       'D',
       'f',
-      ['Set', 'x', 2.5],
+      ['List', 'x', 2.5],
     ]);
   });
 
@@ -2239,7 +2203,7 @@ describe('PARTIAL DERIVATIVE NOTATION (∂)', () => {
     expect(raw('\\frac{d^{101}}{dx^{101}} \\sin(x)')).toEqual([
       'D',
       ['Sin', 'x'],
-      ['Set', 'x', 101],
+      ['List', 'x', 101],
     ]);
     const e = ce.parse('\\frac{d^{1000}}{dx^{1000}} \\sin(x)');
     expect(e.evaluate().json).toEqual(['Sin', 'x']);
@@ -2336,9 +2300,9 @@ describe('PARTIAL DERIVATIVE NOTATION (∂)', () => {
     expect(ce2.box(['Derivative', 'f', -1], { form: 'raw' }).latex).toBe(
       '\\operatorname{Derivative}(f, -1)'
     );
-    expect(ce2.box(['Apply', ['Derivative', 'f', -1], 'x'], { form: 'raw' }).latex).toBe(
-      '\\operatorname{Apply}(\\operatorname{Derivative}(f, -1), x)'
-    );
+    expect(
+      ce2.box(['Apply', ['Derivative', 'f', -1], 'x'], { form: 'raw' }).latex
+    ).toBe('\\operatorname{Apply}(\\operatorname{Derivative}(f, -1), x)');
     for (const j of [
       ['Derivative', 'f', -1],
       ['Derivative', 'f', -2],

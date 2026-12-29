@@ -11,6 +11,140 @@
   keep their rewrites. The Fungrim rule `fungrim:4d6416` declines a negative
   base for the same reason.
 
+### Performance
+
+- **A limit at infinity of a difference of square roots is found faster.**
+  `simplify()` writes `√(x²)` as `|x|` in a sum, and the sum of the dominant
+  terms `x + |x|` could not be ranked, so the search recursed through nested
+  logarithms. `Limit(√(x² + x) − x, x → ∞)` took 0.76 s and takes 0.13 s;
+  `Limit(x − √(x² − 5), x → ∞)` took 0.53 s and takes 0.03 s; and
+  `Limit(√(4x² + x) − 2x, x → ∞)` took 0.44 s and takes 0.04 s. The values
+  do not change.
+
+- **A limit at infinity of a difference with an arctangent is found faster.** A
+  sum whose terms do not change is no longer compared term by term, and a growth
+  comparison that failed is not run again with the same nesting. The value does
+  not change: `Limit(2x(π/2 − arctan(3x)), x → ∞)` is `2/3`.
+
+- **A stack overflow no longer leaves the engine in a root construction.** After
+  a `simplify()` overflowed the stack, every later boxing treated itself as nested
+  and never cleaned up its units, so solving `x + 1 = foo(1)` gave `-1 + foo(1)`
+  instead of no roots. The cleanup of a root construction now resets its state before
+  it calls anything, so the engine is left clean at any stack depth (ce-cix).
+
+- **`simplify` of an odd root of a negative radicand with no visible sign no longer
+  loops or throws.** `Multiply(-1/2 + sqrt(3)/2 i, Negate(Power(Negate(Sin(10pi/9)), 1/3)))`
+  now simplifies and keeps its value. `Root(sin 4, 3)` stays as written; `Root(-2, 3)`
+  and `Root(-sin 1, 3)` still extract the sign.
+
+- **`solve` returns every complex root of `x^n = c` with its imaginary part.**
+  `simplify` dropped the imaginary part of an exact complex radical coefficient
+  such as `(√2 + i√2)·2^(3/4)`. With `x^4 = -8`, the solutions were not roots; with
+  `x^8 = 8` and `x^12 = -32`, a root was missing or wrong.
+
+- **A residue whose Laurent expansion ends below `x^-1` is computed from a wider
+  expansion** (ce-1mj). `Residue((tan x - x) sin(x)^-2 x^-4, x, 0)` was `1/9` and
+  is now `11/45`; the sum `Residue((tan x - x) sin^-2 x x^-4 + 1/x, x, 0)` was
+  `10/9` and is now `56/45`. The coefficient at `x^-1` is read only when the
+  expansion reaches it.
+
+- **`Solve` finds the root of a power whose exponent is a fraction written as an
+  expression again.** With `x^{-1/3} = 2` and `\frac{1}{x^{1/5}} = 2`, `Solve`
+  gave no result since version 0.216.0 and now gives `1/8` and `1/32`. The same
+  holds for an exponent that is a complex number written as an expression:
+  `x^{i} = 2` now gives `2^{-i}`. An exponent that is not a number, such as `a`
+  or `π` in `x^{1/a} = 2`, is unchanged.
+
+- **A limit at infinity of a product with a factor that tends to 0 is no longer
+  wrong.** A negative power of a base that tends to 0 was ranked as bounded, and
+  a series product with a term that cancels in the computed window claimed more
+  terms than it had. `x(π/2 − arctan x)²` and `x·ln(1+2/x)²` gave `+∞` and are
+  `0`; `x²·tan(1/x)²` gave `+∞` and is `1`;
+  `x⁴(sin(1/x) − 1/x)·ln(1+2/x) − 1` gave `−1` and is `−4/3`. Some limits where
+  such a base has no series in `1/x`, as `x(π/2 − arctan(ln x))²`, are now left
+  unevaluated: they rested on the same guess that gave the wrong values.
+
+- **The limit at infinity of `x*(pi/2 - arctan(x))` is `1` again.** `arctan` has
+  no series about an infinite argument, so the difference with its end value was
+  left unevaluated. It is now read as `arctan(1/x)`, as are
+  `x^2*(pi/2 - arctan(x^2))` and the same forms at `-oo`.
+
+- **The limit at infinity of `arctan(x)^x` is `+oo` again.** A power whose base
+  is real with a positive limit, such as `arctan(x)` or `2 + tanh(x)`, now has a
+  limit when the exponent contains the variable.
+
+- **`Solve` of a polynomial with repeated factors gives every root.** `7(x-1)^3(x-2)^3(x-3)^3(x-4)^3(x-5)^3(x-6)^3 = 0` gave `null`, and `(x-1)^40(x-2)^40 = 0` gave `null`. The roots are now those of the square-free part of the polynomial, each once.
+
+## 0.239.0 _2026-12-29_
+
+### Behavior Changes
+
+- **One rule for the operators that take a function.** `D`, `Integrate`, `Limit`,
+  `Series`, `Solve`, `NSolve`, `JacobianMatrix`, `NIntegrate`, `NLimit`, `ND`,
+  `Map` and the other operators with a callback now read their first operand in
+  the same way:
+  - *A function* is an ordinary argument: `integrate(x => x^2, 0, 1)`,
+    `limit(f, 2)`, `D(x => x^3)(2)`. Its parameters are its own.
+  - *A formula with a named variable* is about that name: `D(e, x)`,
+    `integrate(e, (x, a, b))`, `limit(e, x, a)`, `solve(e, x)`, and now also
+    `nIntegrate(e, (x, a, b))`, `nLimit(e, x, a)` and `nd(e, x, a)`. Every `x` in
+    `e`, and in the formulas that `e` reads, is the variable. The other names have
+    their values. The result is a formula in `x`, so it has the value of `x` when
+    `x` has one.
+    A function in `e` is taken at the variable, whatever gives it: `D(f, x)` is about
+    `f(x)`, and with `g(p) = D(p, x)`, `g(sin)` is `cos(x)`.
+    With several variables, the bound of a later one is a formula in the earlier ones:
+    with `a = 1 - x`, `integrate(1, (x, 0, 1), (y, 0, a))` is `1/2`.
+  - *A formula with no named variable* is read as a function of the names written
+    in it: `D(x^2)` is `x => 2x`. It does not matter whether a name has a value.
+    When the number of names is not the expected one, the error lists the names.
+
+  These programs change:
+
+  | Program | Before | Now | Write |
+  | --- | --- | --- | --- |
+  | `D(x^2) + 1` | `2x + 1` | type error: `D(x^2)` is a function | `D(x^2, x) + 1` |
+  | `integrate(x^2)` | unevaluated | `x => 1/3 * x^3` | `integrate(x^2, x)` for a formula |
+  | `D(a*x^2)`, `solve(a*x == 4)` | `2a * x`, `[4 / a]` | error: two names, `a` and `x` | `D(a*x^2, x)`, `solve(a*x == 4, x)` |
+  | `D(G)`, `solve(G)`, `limit(G, 2)`, with a formula in `G` | read the formula | type error: `G` is not a function | `D(G, x)`, `solve(G, x)`, `limit(G, x, 2)` |
+  | `nIntegrate(G, 0, 1)`, with `G = sin(x)` | `0.459…` | type error | `nIntegrate(G, (x, 0, 1))` |
+  | `nIntegrate(x => G, 0, 1)`, with `G = sin(x)` | `0.459…` | unevaluated: the parameter is not the `x` of `G` | `nIntegrate(G, (x, 0, 1))` |
+  | `nIntegrate(k*x, 0, 1)`, with `k = 2` | `NaN` | error: two names, `k` and `x` | `nIntegrate(k*x, (x, 0, 1))` or `x => k*x` |
+  | `D(3*G, x)`, with `G = x^2` | `0` | `6x` | |
+  | `D(a*x^2, x)`, with `a = 3` | `2a * x` | `6x` | `D(a*x^2, x)` before `a` has a value |
+  | `D(x^2, x)`, with `x = 5` | `2x` | `10` | `D(x => x^2)` for the function |
+  | `integrate(x^2, x)`, with `x = 5` | `1/3 * x^3` | `125/3` | `integrate(x^2)` for the function |
+  | `D(f(2), x)`, with `f(a) = a*x^2` and `x = 5` | `4x` | `0`: `f` runs as usual, and `f(2)` is 50 | `f(a, x) = a*x^2` and `D(f(2, x), x)` |
+  | `limit(f, a, 1)`, with a function `f` | the limit at `a` from above | the limit of `f(a)` as `a` tends to 1 | `limit(f, x, a, 1)` or `limit(t => f(t), a, 1)` |
+  | `D(t => t^2, x)` | `0` | error: a function and a variable | `D(t => t^2)` or `D(x^2, x)` |
+  | `x^2 == 4 \|> solve(x)` | `[0]` | type error | `x^2 == 4 \|> solve(_, x)` or `\|> solve` |
+  | `x^3 \|> D(x)` | `1` | unevaluated: `D(x)` is the derivative of a function named `x` | `x^3 \|> D(_, x)` or `\|> D` |
+  | `x^3 \|> integrate(x)` | `1/4 * x^4` | unevaluated, for the same reason | `x^3 \|> integrate(_, x)` |
+  | `jacobianMatrix(G)`, with a list in `G` | read the list | type error | `jacobianMatrix(G, [x, y])` |
+
+  A pipe adds its value to a call only when a required argument is missing, and
+  `solve(x)`, `D(x)` and `integrate(x)` are complete calls: they are about the name
+  `x`. To put the value of a name in a formula that is read as a function, use
+  `evaluate`: with `G = sin(x)`, `nIntegrate(evaluate(2*G), 0, 1)` integrates
+  `2*sin(x)`. In LaTeX, write the differential when the integrand is a constant or a
+  single name, or has several names: `\int_0^1 2` and `\int_0^1 xy` are errors, and
+  `\int_0^1 x` is the integral of a function named `x`. `\int_0^1 x \,dx` is `1/2`. When the variable has a
+  list as its value, the result is what the formula gives at that list: with
+  `x = [1, 2]`, `D(x^2, x)` is `[2, 4]`.
+  Compiled code accepts `D(f)(x)`, `integrate(f)(x)` and `integrate(f, a, b)`, and
+  `nIntegrate(f, a, b)` and `ND(f, x)`, with the name of a function.
+
+- **`D`, `Integrate`, `Limit`, `Solve` and `Series` run the functions that their
+  formula calls**, once, also when a function has an effect. With
+  `function f(z) { print("run"); z * x * y }`, `D(f(1), x)` prints and is `y`; it
+  was `0`. A function whose body has several statements no longer needs a
+  `simplify` or an `evaluate` around the call. With a host function declared
+  `pure: false`, these operators stayed unevaluated.
+
+- **`ln(x^(2/3))` is `2/3 * ln(|x|)`.** It was `2/3 * ln(x)`, which is not a real
+  number for a negative `x`. `solve(ln(x^(2/3)) == 1, x)` gives both roots,
+  `[-(e^(3/2)), e^(3/2)]`, in this order.
+
 - **A set-builder reads the variables of its interval and of its condition.**
   With `let p = 3`, `Set(2 * k, Element(k, Interval(0, p)))` stayed as it is and
   is now `Set(0, 2, 4, 6)`. A set-builder that a function or a block returns has
@@ -43,6 +177,22 @@
 - **The derivative of a formula with a `Limits` clause that reads a parameter is
   evaluated.** `Function(D(t * Sum(k, Limits(k, 1, k)), t), k)` applied to 3 is 6.
   It stayed the sum, and the other spellings of the clause were evaluated.
+
+- **A limit or an integral reads the bounds of an inner sum whose index has the
+  name of its variable.** `limit(x => sum(1, (x, 1, floor(x))), 2)` was 2. The sum
+  is 1 below 2 and 2 above, so it has no limit and stays unevaluated, as with
+  another index name. `Integrate(sum(1, (x, 1, 1 + floor(x))), (x, 0, 3))` stayed
+  unevaluated and is now 6.
+
+- **A limit, an integral or a solver reads the body of a function in which an
+  index has the name of the parameter.** With
+  `g(x) = floor(x) + sum(x, (x, 1, 2))`, `limit(x => g(x), 2, -1)` was 5 and is
+  now 4, as with another index name. With `g(x) = x^2 + sum(x, (x, 1, 2))`,
+  `Integrate(g(x), (x, 0, 1))` and `Solve(g(x) == 7, x)` stayed unevaluated and
+  are now 10/3 and `[2, -2]`. A second derivative of nested local functions with
+  the same parameter name is evaluated (CE-5303). With
+  `g(z) = (x => integrate(x*2, (x, 0, x)))(z)`, `limit(x => g(x), 5)` was
+  `10 * x_1_1` and is now 25.
 
 - **Products preserve the written order of factors that can be matrices.**
   Untyped function parameters can receive matrices in interpreted and
@@ -89,11 +239,6 @@
   The offsets were added exactly, so the last digits of a long sum can change:
   with `ce.precision = 15`, the sum of the 250 readings 1.5 °C, 3 °C, … 375 °C
   was `115350 K` and is now `115349.99999999965 K` (CE-4887).
-
-- **A factored polynomial keeps its explicit variable.** With `let k=7`,
-  `let p=factor(k+1,k)` keeps `k+1` when you read `p`. After `k=10`,
-  `evaluate(p)` gives 11. This applies to scalar polynomials with numeric
-  coefficients and no field generator. Ordinary `factor(k+1)` still reads k.
 
 - **`N(evaluate(x))` computes `x` exactly, then rounds the result.** It was the
   same as `N(x)`, which can round intermediate values. With
@@ -240,85 +385,43 @@
   [1, 1]`. Declare the symbol as a number to get `[5a,6a]`. A symbol that is not
   declared is still read as a number.
 
-- **A written `evaluate(...)` that reads a name bound inside the formula of a
-  calculus operator leaves the operator unevaluated.** The names are the index
-  of a `sum`, a `product` or a table, the variable of a `for` loop, the
-  parameter of a function in the formula, a local of a block, and a name that a
-  `match` binds. `D(sum(t*evaluate(x), (x, 1, 2)), t)` was 3 and now has no
-  value; write `t*x`. The same applies to a variable of the program whose value
-  has such a name (`evaluate(a)` with `a = x`), and, below such a binder, to
-  `ReleaseHold(q)` and `2*symbol(nm)`, which can give any name. An
-  `evaluate(...)` that reads only the arguments of the function is not changed:
-  with `function g(p) { D(sum(t*evaluate(p), (x, 1, 2)), t) }`, `g(x)` is `2x`.
-  Several of the cases that now have no value gave a wrong one:
-  `D(sum(t*evaluate(i), (i, 1, 2)), t)` was `2i` (CE-5119, CE-5121, CE-5123,
-  CE-5125, CE-5127, CE-5129, CE-5283).
-
-### Performance
-
-- **A limit at infinity of a difference of square roots is found faster.**
-  `simplify()` writes `√(x²)` as `|x|` in a sum, and the sum of the dominant
-  terms `x + |x|` could not be ranked, so the search recursed through nested
-  logarithms. `Limit(√(x² + x) − x, x → ∞)` took 0.76 s and takes 0.13 s;
-  `Limit(x − √(x² − 5), x → ∞)` took 0.53 s and takes 0.03 s; and
-  `Limit(√(4x² + x) − 2x, x → ∞)` took 0.44 s and takes 0.04 s. The values
-  do not change.
-
-- **A limit at infinity of a difference with an arctangent is found faster.** A
-  sum whose terms do not change is no longer compared term by term, and a growth
-  comparison that failed is not run again with the same nesting. The value does
-  not change: `Limit(2x(π/2 − arctan(3x)), x → ∞)` is `2/3`.
-
 ### Resolved Issues
 
-- **A stack overflow no longer leaves the engine in a root construction.** After
-  a `simplify()` overflowed the stack, every later boxing treated itself as nested
-  and never cleaned up its units, so solving `x + 1 = foo(1)` gave `-1 + foo(1)`
-  instead of no roots. The cleanup of a root construction now resets its state before
-  it calls anything, so the engine is left clean at any stack depth (ce-cix).
+- **`nIntegrate(f, a, b)` of a function with a long loop is fast.** The check for a
+  pole computed a formula with one more term at each step of the loop. With 400
+  steps, it took about 10 seconds.
 
-- **`simplify` of an odd root of a negative radicand with no visible sign no longer
-  loops or throws.** `Multiply(-1/2 + sqrt(3)/2 i, Negate(Power(Negate(Sin(10pi/9)), 1/3)))`
-  now simplifies and keeps its value. `Root(sin 4, 3)` stays as written; `Root(-2, 3)`
-  and `Root(-sin 1, 3)` still extract the sign.
+- **CE-5447: the numeric value of a double integral that overflows no longer runs
+  for minutes.** `N()` of the integral of `e^(x - y)` over `0 < y < x` gives `+oo`
+  in about a second. Where the integrand is too large for a float on a part of a
+  finite inner range and the integral is finite, the value is `NaN`; `evaluate()`
+  gives the exact value.
 
-- **`solve` returns every complex root of `x^n = c` with its imaginary part.**
-  `simplify` dropped the imaginary part of an exact complex radical coefficient
-  such as `(√2 + i√2)·2^(3/4)`. With `x^4 = -8`, the solutions were not roots; with
-  `x^8 = 8` and `x^12 = -32`, a root was missing or wrong.
+- **An integral in a function called with a symbol that has the name of another
+  parameter reads the right variable.** With
+  `f(n, b) = Integrate(x^n, Limits(x, 1, b))`, the condition in the value of
+  `f(b, 2)` was `2 != -1` and is now `b != -1`. `f(b, -1)` was `NaN`, and has now
+  the value of `f(c, -1)` with `b` for `c` (CE-5457).
 
-- **A residue whose Laurent expansion ends below `x^-1` is computed from a wider
-  expansion** (ce-1mj). `Residue((tan x - x) sin(x)^-2 x^-4, x, 0)` was `1/9` and
-  is now `11/45`; the sum `Residue((tan x - x) sin^-2 x x^-4 + 1/x, x, 0)` was
-  `10/9` and is now `56/45`. The coefficient at `x^-1` is read only when the
-  expansion reaches it.
+- **`IndexOf`, `Count`, `Contains`, `Unique`, `Tally`, `StartsWith`, `EndsWith`,
+  `ContainsSequence` and `RangeOf` wait while a name with no value can change the
+  answer** (CE-5471). While `c` has no value,
+  `IndexOf([c, 7], 3)` was `0`, also after `c = 3`. It now stays unevaluated, and is
+  `1` after `c = 3`, as `Element(3, [c, 7])` already did. `IndexOf([3, c], 3)` is
+  still `1`. A list of symbols waits too: `Unique([a, b])` stays unevaluated.
 
-- **`Solve` finds the root of a power whose exponent is a fraction written as an
-  expression again.** With `x^{-1/3} = 2` and `\frac{1}{x^{1/5}} = 2`, `Solve`
-  gave no result since version 0.216.0 and now gives `1/8` and `1/32`. The same
-  holds for an exponent that is a complex number written as an expression:
-  `x^{i} = 2` now gives `2^{-i}`. An exponent that is not a number, such as `a`
-  or `π` in `x^{1/a} = 2`, is unchanged.
+- **A Jacobian matrix in a function takes every variable at its value, also
+  where an argument of the function has the name of a variable** (CE-5293). With
+  `function g(x, p) { jacobianMatrix([p*y, 1+x], [x, y]) }`, `g(3, x^2)` was
+  `[[6y,x^2],[1,0]]` and is now `[[6y,9],[1,0]]`. With
+  `function g(x, y) { jacobianMatrix([x^2*y, x], [x, y]) }`, `g(y, x)` was
+  `[[3y^2,3x^2],[1,1]]` and is now `[[2x * y,y^2],[1,0]]`. A matrix that names a
+  function and no variables, `jacobianMatrix(F)`, in an `if` that is decided after
+  the call, is now taken at the values of the variables too. A coefficient
+  declared with `let` is now read in every entry where an argument is put in: with
+  `let c = 5` and `function g(x, y) { jacobianMatrix(c*x*y, [x, y]) }`, `g(7, 8)`
+  was `[8c,7c]` and is now `[40,35]`.
 
-- **A limit at infinity of a product with a factor that tends to 0 is no longer
-  wrong.** A negative power of a base that tends to 0 was ranked as bounded, and
-  a series product with a term that cancels in the computed window claimed more
-  terms than it had. `x(π/2 − arctan x)²` and `x·ln(1+2/x)²` gave `+∞` and are
-  `0`; `x²·tan(1/x)²` gave `+∞` and is `1`;
-  `x⁴(sin(1/x) − 1/x)·ln(1+2/x) − 1` gave `−1` and is `−4/3`. Some limits where
-  such a base has no series in `1/x`, as `x(π/2 − arctan(ln x))²`, are now left
-  unevaluated: they rested on the same guess that gave the wrong values.
-
-- **The limit at infinity of `x*(pi/2 - arctan(x))` is `1` again.** `arctan` has
-  no series about an infinite argument, so the difference with its end value was
-  left unevaluated. It is now read as `arctan(1/x)`, as are
-  `x^2*(pi/2 - arctan(x^2))` and the same forms at `-oo`.
-
-- **The limit at infinity of `arctan(x)^x` is `+oo` again.** A power whose base
-  is real with a positive limit, such as `arctan(x)` or `2 + tanh(x)`, now has a
-  limit when the exponent contains the variable.
-
-- **`Solve` of a polynomial with repeated factors gives every root.** `7(x-1)^3(x-2)^3(x-3)^3(x-4)^3(x-5)^3(x-6)^3 = 0` gave `null`, and `(x-1)^40(x-2)^40 = 0` gave `null`. The roots are now those of the square-free part of the polynomial, each once.
 - **The derivative of `f(x)` has every term when a function literal in the body of
   `f` reads the parameter `x`.** With
   `function f(x) { sum(map(t => t*x^2, [1,2]))+x }`, `D(f(x), x)` was `1` and is now
@@ -328,9 +431,9 @@
 
 - **The derivative of a call of a function that prints or draws a random number is
   no longer 0 when the body of the function reads the variable.** With
-  `function f(z) { print("run"); z * x * y }`, `D(f(1), x)` was `0`. It now stays
-  unevaluated, and so do the entries of a `jacobianMatrix`. Use
-  `D(evaluate(f(1)), x)` to run the function first (CE-5435).
+  `function f(z) { print("run"); z * x * y }`, `D(f(1), x)` was `0` and is now
+  `y`. The function runs once. The same applies to the entries of a
+  `jacobianMatrix` (CE-5435).
 
 - **A function with a `bind` parameter and a rest parameter keeps every argument.**
   With `function z(hold e, bind v, ...p) { p }`, `z(w^2, w, 1, 2, 3)` was `[1]`
@@ -428,9 +531,8 @@
   with no value is a formula, not `NaN`** (CE-5297). With `F` for
   `NIntegrate(t => t*x^2, 0, 1)`, `D(F*x, x)` was `NaN` and is now
   `x * D(F, x) + F`. The same applies to `NLimit`, to a power or a function of the
-  integral, and to the elements of a written list. `F` alone is still `NaN` when
-  `x` has no value, and so is a derivative that adds a list to `F*x` or multiplies
-  it by one. Write `Integrate` to get a closed form: `3/2 * x^2`.
+  integral, and to the elements of a written list. `F` alone was `NaN` when `x` has
+  no value, and now stays unevaluated (CE-5445). Write `Integrate` to get a closed form: `3/2 * x^2`.
 
 - **Under `.N()`, a search in a collection of fractions gives its value, not a
   type error** (CE-5163). `CountIf([1/3, 2/3], c => c < 1/2).N()` was an
@@ -474,9 +576,9 @@
   formula has a value** (CE-5055). After `let w = 3`, `limit(w*t, t, 0)` was
   `0w` and is now `0`, as it is when `w` has no value, and
   `limit(cos(w*t), t, 0)` was `cos(0w)` and is now `1`. The product stays when
-  its value is not a finite number: after `let k = 0`, `limit(t*ln(k), t, 0)` is
-  still `0ln(k)`, because `ln(0)` is infinite. Not fixed: after `let k = 0`,
-  `limit(t*ln(k) + 1, t, 0)` is `1`, although the formula has no value.
+  its value is not a finite number: after `let k = 0`, `limit(t*ln(k), t, 0)` and
+  `limit(t*ln(k) + 1, t, 0)` stay unevaluated, because `ln(0)` is infinite. The
+  second one was `1`.
 
 - **The value of an operator over a nested call holds the value of the call, so
   printing it no longer calls the function again** (CE-5029). With `h` declared
@@ -540,15 +642,11 @@
   of a pipe (CE-5407).
 
 - **The name of a function in `D(f, x)`, `integrate(f, (x, 0, 1))` and
-  `Series(f, x)` is the formula `f(x)`, also when a parameter holds the
-  function** (CE-5185). With `function g(f) { D(f, x) }`, `g(z => 5*z)` was 0
-  and is now 5. The derivative of a local function in an `if` that is decided
-  after the call was also 0. With `let f = z => 5*z`, `integrate(f, (x, 0, 1))`
-  was an `incompatible-type` error and is now `5/2`, `Series(f, x)` was `f`, and
-  `D(f, [x, 2])` was not computed. A function literal written in the operator
-  does not change: `D(z => 5*z, x)` is 0. When the function has more parameters
-  than the operator has variables, the derivative stays as written, as
-  `D(f(x), x)` does.
+  `Series(f, x)` is the formula `f(x)`** (CE-5185). With `let f = z => 5*z`,
+  `integrate(f, (x, 0, 1))` was an `incompatible-type` error and is now `5/2`,
+  `Series(f, x)` was `f` and is now `5x`, and `D(f, [x, 2])` was not computed and is
+  now `0`. When the function is a parameter that can hold a literal, write the call:
+  with `g(f) = D(f(x), x)`, `g(z => 5*z)` is 5.
 
 - **`NDSolve` and `NDSolveFunction` give the right solution when the equation
   holds a double integral whose outer variable also has a value in the program**
@@ -639,6 +737,15 @@
   `Pochhammer(L, 0)`, `Binomial(L, 0)` and `(2L)^0` evaluated to `1`, also after
   `L = [3, 4]`. They now stay as written until `L` has a value, and are then
   `[1,1]`. Not fixed: `simplify()` of `(t * L)^0` is still `1` (CE-5367).
+
+- **A limit at a list pairs it with a list that the formula multiplies by a
+  parameter or by an element of one.** With
+  `f(x, p) = limit(p*t + [1, 2]*p[1], t, x)`, `f([1, 2], [100, 10])` was
+  `[[200,300],[120,220]]` and is now `[200,220]`, as for `p*x + [1, 2]*p[1]`. The
+  limit at a point where the formula divides 0 by 0 has its value when the
+  formula multiplies a whole parameter list: with `p*t + [2, 4] + sin(t)/t`,
+  `f([1, 0], [100, 10])` was `[102 + sin(1),NaN]` and is now
+  `[102 + sin(1),5]`.
 
 - **A limit, a definite integral or a series at a matrix pairs its rows with a
   sorted list of another length** (CE-5375). With

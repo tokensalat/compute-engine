@@ -2,6 +2,17 @@
 
 27 December 2026 · Design investigation, for review
 
+**Superseded for operators that expect a function.** The rule for `D`, `integrate`,
+`limit`, `series`, `solve`, `nSolve`, `nIntegrate`, `nLimit` and `nd` is now in
+[Operators that expect a function](../SCOPING-MODEL.md#operators-that-expect-a-function):
+their operand is a function, or a formula. A formula with a named variable is evaluated
+with no value for that variable, as below. A formula with no named variable is held and
+read as a function. Two results below change: with `x = 5`, `D(3x^2, x)` is `30`, not an
+error, and a formula with several names and no named variable is an error. The rule below still
+applies to operators that transform a formula: `factor`, `partialFraction`,
+`coefficientList`, `polynomialDegree` and the target of `replaceAll`. The evidence and
+the measurements remain valid for the engine that they describe.
+
 **Status.** Proposal. No source, test, contract or issue was changed. This
 version replaces the first proposal (letters, and an operator that hides its
 variable). The evidence gathered for that proposal is in the
@@ -160,7 +171,7 @@ lines, 47 added lines in 11 other files, and covers 12 operators: `D`,
 `polynomialDegree`.
 
 **The rule holds with no exception for an operator.** One definition was
-missing, see R4 below.
+missing, and is now R4 below. The counts in this section were taken before R4.
 
 **Application programs.** 50 of 51 programs give the same result, in the same
 time (1,181 s today, 1,179 s with the prototype, summed over the programs). The
@@ -206,12 +217,29 @@ can be deleted: nothing was deleted, and a function that these programs do not
 reach is not counted. `binding-sites.ts` stays, because `sum`, loops and function
 parameters use it.
 
+**Existing tests.** 330 test files with 14,337 tests ran on both versions, and
+the 130 files with a changed test ran again after R4. 2,080 tests fail in those
+130 files. 168 of them show the error of R4, 591 another type error (mostly a
+variable that has a value), 156 `NaN`, and 31 a changed snapshot. A sample was
+read, not every test. Two files stopped on the cost of a full evaluation (see
+below) and are not counted. Step 6 must check each changed test against the rule.
+
+**The LaTeX reading (R2)** was tested with 120 files. 203 tests fail only in that
+run, but some of them show R4, because the files outside the 130 had not run
+since R4. Many others only show the new form of the parsed expression.
+
 **What the prototype does not do yet**
 
 - The numeric operators (`nIntegrate`, `nLimit`, `nd`) still use the old
   handling. `function h(p) { nIntegrate(t => D(p, x), 0, 1) }` with `h(x*t)`
   gives `0.5` in both versions, because the `t` of the caller is taken for the
   parameter. They must follow the same rule.
+- `N()` of a nested integral with no closed form stays unevaluated when it is
+  written in LaTeX: `\int_0^1\int_0^{1-x}\sqrt{x+y^3}\,dy\,dx` is `0.3157`
+  today. The numerical integration must accept a function whose value is an
+  integral.
+- `D((a, b) => a^2*b)` differentiates by the first parameter without a message.
+  It must be an error (R5).
 - The operand is evaluated in full, so its own cost is paid. `D(sum(xs), j)`
   with 20,000 exact fractions does not finish in the test, and neither does an
   integral of a polynomial of degree 65,536. `sum(xs)` alone has that cost today.
@@ -244,14 +272,16 @@ function, so a stored formula is a constant there. With `p := x^2`,
   under R1. This also removes the source of the `assume` regression described
   in the appendix. Not tested on the current source.
 
-- **R4. A function with a named variable: `D(f, x)` with `f = z => 5z^2`.**
-  Open. Today the result depends on how `f` was written: `10x` by its name, `0`
-  for the literal. The prototype applies the function, so `D(f, x)` is
-  `D(f(x), x)` = `10x` for every operator. That also makes `D(t => t*j, j)` equal
-  to `2j`, where a reader may expect `t`. The other choice is an error that says
-  to write `D(f)` or `D(f(x), x)`. Recommended: the error. It leaves two forms, a
-  formula with its variable and a function alone, and it removes the ambiguity
-  of `limit(f, a, 1)`, where `a` can be the variable or the point.
+- **R4. A function takes no variable. Approved by the user on 28 December 2026.**
+  An operator accepts two forms: a formula with its variable, `D(f(x), x)`, and a
+  function alone, `D(f)`. `D(f, x)` with a function `f` is an error that names
+  both forms, however `f` was defined. Today `D(f, x)` is `10x` for
+  `f = z => 5z^2` by its name and `0` for the literal. The rule also settles
+  `limit(f, a, 1)`: `a` is the point and `1` the direction.
+- **R5. `D` of a function of several variables is an error. Approved by the user
+  on 28 December 2026.** `D((a, b) => a^2*b)` does not say in which variable.
+  `D(a^2*b, a)` does. `derivative(f)` keeps its present meaning, with an order for
+  each argument.
 
 ## Contracts that would change
 
@@ -270,6 +300,15 @@ Only after approval:
   "Binders".
 - Epsil pages on evaluation, calculus and polynomials.
 
+One documented result changes that this page did not list before. A function
+written in the call is an ordinary function, so with `g(p) = limit(x => p, 3)`,
+`g(x^2)` is `x^2`. "The arguments of a call" gives `9`, and `1/3` for
+`nIntegrate(x => p, 0, 1)`.
+
+The canonical MathJSON of an integral and a limit also changes. Today it is a
+`Function` with `Limits` that name the variable again. With R4 that is an error:
+the limits of a function have no name.
+
 ## Plan
 
 Each step can be reverted alone.
@@ -284,8 +323,20 @@ Each step can be reverted alone.
 | 6 | Apply the rule, one operator family at a time, with its documents | suites, applications, compiled values, timing within 3% | |
 | 7 | Remove the exceptions in the table, review the 32 issues | | |
 
-Steps 1 and 2 change nothing permanent and decide whether the rest is worth
-doing.
+**Result of steps 1 and 2:** both conditions of step 1 are met, except that the
+differences were classified by kind and sampled. For step 2, the unused code was
+measured and not deleted, and compiled code was compared on nine functions only.
+Recommended: continue with step 3, and include the numeric operators in it.
+
+**Result of step 3** (in a worktree at `50a6b0036ca3620f9a8cc82d4e483d47290cbc34`,
+not yet on `main`): `D`, `integrate`, `solve`, `nSolve` and `limit` accept a function
+alone, interpreted and compiled. A function given to `nIntegrate`, `nLimit` or `nd` is
+an ordinary function: when a value that it reads has the name of its parameter, each
+sample is an ordinary call. 561 test files and the 51 applications have no failure
+that the unmodified commit does not have. Eleven older test files changed their
+expected values. To integrate a formula with several names, the user now writes
+`nIntegrate(evaluate(k*G), 0, 1)`: these operators have no way to name the variable
+of a formula.
 
 ## Alternatives
 
@@ -552,3 +603,45 @@ after their variables have gone. A common *fix* is not demonstrated.
   check, compiled comparison or memory measurement was made.
 - One suite did not finish, and 5 of the 50 sampled differences are not
   classified.
+
+## Result of step 3, after the merge
+
+Measured on 28 and 29 December 2026. This replaces the earlier results of step 3 in the
+plan above: a formula with several names now names its variable,
+`nIntegrate(k*G, (x, 0, 1))`. The operators of
+[Operators that expect a function](../SCOPING-MODEL.md#operators-that-expect-a-function)
+follow the rule. The gaps that remain are listed there.
+
+- **Existing tests.** The first complete merge
+  (`f617a301355119bd66e92f1079eb025c2863b5fa`) made 1,833 of 13,051 tests fail, in 161
+  files. Most of them recorded results of the earlier rules. The update of the tests
+  changed 145 files and removed more than it added (4,515 lines added, 11,009
+  removed): many tests of a repair of names became one test of the rule. 278 failures
+  that the update left were defects of the engine. Two reviewers who did not write the
+  updates checked 143 of the files.
+- **Rest of the suite.** 59 of about 105,000 tests failed in the other files. At the end, all
+  of the 120,025 tests of the suite pass.
+- **Application programs.** 51 of 51 give the same results as before
+  (`b359163a329760e65d37dde0cd23f2d25cb96a27`).
+- **Guides.** The examples of the Compute Engine guides and of the library reference on
+  cortexjs.io were run before and after the change. At least 13 of them give another value:
+  all follow from the rule, except one (a `solve` over an interval, reported as a
+  defect).
+- **Issues.** Of the 32 issues that the scoping model listed as defects of the earlier
+  rule, the witnesses of 6 still give a wrong value: CE-4925, CE-5175, CE-5177, CE-5181,
+  CE-5183 and CE-5347. The other witnesses give the value of the rule, or have no value
+  or an error by the rule. CE-5445 is also solved.
+- **Step 5** is done: the mathematical letters are removed, with the part of `Evaluate`
+  that opened them.
+- **Removal of the old code.** Against `65a893b3d835a1bdcdc728b6ddb30e8b7cfeb8c2`, the
+  TypeScript of `src/` has 5,733 lines added and 16,031 removed, and the tests 8,178 added and
+  12,029 removed. The largest reductions are in `quotation.ts`, `calculus-formulas.ts`,
+  `integrate.ts`, `calculus.ts`, `function-utils.ts` and `prepare-quotation.ts`. The
+  functions to remove were found with the coverage of 217 test files of calculus. What is
+  left of the quotation code serves `hold` functions, macros, rules and `Hold`.
+- **Review.** Three reviewers who did not write the code ran about 1,200 programs on the old
+  and on the new engine. They found wrong or lost values that no test showed (a name in a
+  branch that is not decided, the limit of a list, a binder of a `bind` parameter, a function
+  held by a parameter). Each fix has a test in
+  `test/epsil/operators-that-expect-a-function.test.ts` or
+  `test/epsil/operators-in-calls.test.ts`.

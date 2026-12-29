@@ -144,9 +144,10 @@ import {
   elementCountOfFiniteSource,
   enumerableFromAllSources,
   enumerableFromSource,
-  holdsConditionalValue,
   isBroadcastableCollection,
   isDeclaredScalarNumber,
+  mayBecomeSame,
+  searchMayStillMatch,
   isEnumerableSource,
   isFiniteBroadcastParticipant,
   isUnresolvedCollectionOperand,
@@ -240,6 +241,12 @@ import {
   callbackSymbolDefinition,
   type CallbackSupply,
 } from '../boxed-expression/callback-arity.js';
+import {
+  holdsNames,
+  implicitFunction,
+  namesOf,
+  type FunctionPlace,
+} from '../boxed-expression/implicit-function.js';
 import {
   extractFiniteDomainWithReason,
   filterValuesWithCondition,
@@ -1239,7 +1246,8 @@ function sequenceSearchOperands(
 }
 
 /**
- * True when `pattern` occurs in `subject` starting at the 0-based `offset`.
+ * True when `pattern` occurs in `subject` starting at the 0-based `offset`,
+ * and `undefined` while that depends on an unknown (`mayBecomeSame()`).
  * The caller has already checked that the window fits.
  *
  * Elements are compared with `isSameValue()` — the exact structural check
@@ -1256,10 +1264,14 @@ function matchesSequenceAt(
   subject: ReadonlyArray<Expression>,
   pattern: ReadonlyArray<Expression>,
   offset: number
-): boolean {
-  for (let k = 0; k < pattern.length; k++)
-    if (!isSameValue(subject[offset + k], pattern[k])) return false;
-  return true;
+): boolean | undefined {
+  let undecided = false;
+  for (let k = 0; k < pattern.length; k++) {
+    if (isSameValue(subject[offset + k], pattern[k])) continue;
+    if (!mayBecomeSame(subject[offset + k], pattern[k])) return false;
+    undecided = true;
+  }
+  return undecided ? undefined : true;
 }
 
 /**
@@ -2772,28 +2784,15 @@ const SLICE_SIGNATURE_TEXT =
  * is the numeric-domain conflation of `docs/ERROR-MODEL.md` §1: a number
  * cannot tell "no datum" from "no answer".
  *
- * A restricted value whose condition is NOT decided, `2{c}` (`If(c, 2)`),
- * stays in the application: these operators do not thread conditional values
- * at this position (`threadsConditionals: [0]`). A threaded value would give
- * `If(c, Contains([1, 2], 2))`, which becomes `Missing` when `c` becomes
- * false, but the answer is then the search for `NaN`. So the application
- * stays unevaluated until `c` is decided. The same is true for a `List`,
- * `Tuple` or `Set` that holds such a value.
+ * While an expression that is not known yet (a variable with no value, an `If`
+ * whose condition is not decided) can still change the answer, the search stays
+ * unevaluated: `mayBecomeSame()`, for `Unique` and `Tally` too
+ * (ARCHITECTURE.md, "An early answer holds later").
  *
  * The collection operand is different: an absent collection makes the answer
  * absent (`Contains(Missing, 2)` is `Missing`, `IndexOf(Missing, 2)` is
  * `NaN`), and a restricted collection is moved out of the application.
- *
- * Returns `'undecided'` for a value that holds a conditional value whose
- * condition is not decided, and `undefined` otherwise.
  */
-function searchedValueStatus(
-  value: Expression | undefined
-): 'undecided' | undefined {
-  if (value === undefined) return undefined;
-  if (holdsConditionalValue(value)) return 'undecided';
-  return undefined;
-}
 
 /**
  * The 1-based index of `value` in an UNBOUNDED `Range` on an integer grid
@@ -2890,11 +2889,11 @@ function searchIndex(
 const ANONYMOUS_PARAMETER_RE = /^_\d?$/;
 
 /**
- * A boolean-shaped operand carrying at least one anonymous parameter — the
- * bare shorthand for a predicate (`_ > 5`). Used by `Count`, whose second
- * operand is overloaded between a VALUE to match and a PREDICATE to apply:
- * the wildcard is what tells the two apart, so a plain boolean value
- * (`Count(xs, True)`) is still a value.
+ * A boolean-shaped expression carrying at least one parameter — the
+ * bare shorthand for a predicate (`_ > 5`, `x > 5`). Used by `Count`, whose
+ * second operand is overloaded between a VALUE to match and a PREDICATE to
+ * apply: the parameter is what tells the two apart, so a plain boolean value
+ * (`Count(xs, True)`) and a name alone are still values.
  *
  * A comparison over an operand that may be a collection is typed
  * `broadcastable<boolean>`, not `boolean` (`_ > P` with `P` declared
@@ -2904,7 +2903,12 @@ const ANONYMOUS_PARAMETER_RE = /^_\d?$/;
 function isPredicateShorthand(op: Expression): boolean {
   return (
     isBooleanOrBroadcastableBooleanType(op.type.type) &&
-    op.symbols.some((x) => ANONYMOUS_PARAMETER_RE.test(x))
+    (op.symbols.some((x) => ANONYMOUS_PARAMETER_RE.test(x)) ||
+      // `bs[1]` is a value to match, as `bs` is.
+      (!isSymbol(op) &&
+        !isFunction(op, 'At') &&
+        !isFunction(op, 'Field') &&
+        namesOf(op).length > 0))
   );
 }
 
@@ -2975,7 +2979,6 @@ function countAtLevels(
 ): Expression | undefined {
   if (what === undefined || what.isFunction === true) return undefined;
   if (!isFunction(xs, 'List')) return undefined;
-  if (searchedValueStatus(what) === 'undecided') return undefined;
   const range = levelRange(ce, spec);
   if (range === undefined) return undefined;
   const [from, to] = range;
@@ -2983,7 +2986,10 @@ function countAtLevels(
   let n = 0;
   let visited = 0;
   const walk = (part: Expression, level: number): boolean => {
-    if (level >= from && isSameValue(part, what)) n += 1;
+    if (level >= from) {
+      if (isSameValue(part, what)) n += 1;
+      else if (mayBecomeSame(part, what)) return false;
+    }
     if (level >= to || !isFunction(part, 'List')) return true;
     for (const x of part.ops) {
       if (++visited > limit) return false;
@@ -3008,12 +3014,8 @@ function countOfValue(
   // Only a finite collection has a knowable count; anything else stays
   // symbolic, mirroring the 1-arg form.
   // The emptiness of a collection with an effect is read from the walk
-  // below: the test applies the predicate of a `Filter` one more time. There is
-  // no such walk for a value that is not decided.
-  const isUndecided = searchedValueStatus(what) === 'undecided';
-  if ((isUndecided || !impureCountIsReadByWalk(xs)) && xs.isEmptyCollection)
-    return ce.Zero;
-  if (isUndecided) return undefined;
+  // below: the test applies the predicate of a `Filter` one more time.
+  if (!impureCountIsReadByWalk(xs) && xs.isEmptyCollection) return ce.Zero;
   if (!isFiniteWhenCounted(xs)) return undefined;
   // ...and only an enumerable one: `Take(xs, 2)` over a valueless `xs` is
   // finite yet has nothing to walk (see `isEnumerableSource`).
@@ -3022,17 +3024,20 @@ function countOfValue(
   // `Permutations(Range(1, 25))` has 25! elements, which no walk can visit.
   const countOf = xs.baseDefinition?.collection?.countOf;
   if (countOf !== undefined) {
+    if (searchMayStillMatch(xs, what)) return undefined;
     const c = unlessWalkMissedElements(() => countOf(xs, what));
     if (c !== undefined) return ce.number(c);
   }
   let n = 0;
+  let undecided = false;
   for (const x of xs.each()) {
     // A failed cell could hold the value: the count depends on it.
     const failed = failedCellError(x);
     if (failed !== undefined) return failed;
     if (isSameValue(x, what)) n += 1;
+    else undecided ||= mayBecomeSame(x, what);
   }
-  return ce.number(n);
+  return undecided ? undefined : ce.number(n);
 }
 
 /**
@@ -3050,12 +3055,13 @@ function indexOfValue(
   // (`searchIndex`); a finite source is walked instead, so the answer and
   // the walk never disagree.
   if (xs.isFiniteCollection === false && xs.contains(value) === false)
-    return ce.Zero;
+    return searchMayStillMatch(xs, value) ? undefined : ce.Zero;
   // A collection with an `indexOf` facet computes the position with no
   // walk: `Permutations(Range(1, 25))` has 25! elements, which no walk
   // can visit.
   const indexOf = xs.baseDefinition?.collection?.indexOf;
   if (indexOf !== undefined && value !== undefined) {
+    if (searchMayStillMatch(xs, value)) return undefined;
     const position = unlessWalkMissedElements(() => indexOf(xs, value));
     if (position !== undefined) return ce.number(position);
   }
@@ -3065,12 +3071,16 @@ function indexOfValue(
   // the value: a match before the first failed cell decides the
   // position, otherwise the answer is the error of that cell
   // (`IndexOf([1, <error>, 3], 3)`).
-  const seen: { failed?: Expression } = {};
+  // An element that can still become the value leaves the position open.
+  const seen: { failed?: Expression; undecided?: boolean } = {};
   const index = searchIndex(xs, (x) => {
     seen.failed = failedCellError(x);
-    return seen.failed !== undefined || isSameValue(x, value);
+    if (seen.failed !== undefined || isSameValue(x, value)) return true;
+    seen.undecided = mayBecomeSame(x, value);
+    return seen.undecided;
   });
   if (seen.failed !== undefined) return seen.failed;
+  if (seen.undecided) return undefined;
   return index === undefined ? undefined : ce.number(index);
 }
 
@@ -3260,6 +3270,29 @@ function reportUndecidedVerdict(
 ): void {
   if (verdict.unknowns.length === 0) return;
   element.engine._epsilUndecidedPredicateHook?.(operator, element, verdict);
+}
+
+/** How `operator` calls its callback, for `implicitFunction()`. */
+function functionPlace({
+  operator,
+  supply,
+}: {
+  operator: string;
+  supply: CallbackSupply | ReadonlyArray<CallbackSupply>;
+}): FunctionPlace {
+  const supplies = Array.isArray(supply) ? supply : [supply as CallbackSupply];
+  return { operator, counts: supplies.map((x) => x.count) };
+}
+
+/** `implicitFunction()` for the operand `op` of an eager operator. A value that is not a
+ * function is reported by the signature, which can take it (`Partition(xs, 2)`). */
+function implicitCallback(
+  op: Expression | undefined,
+  place: FunctionPlace
+): Expression | undefined {
+  if (op === undefined || op.type.matches('function')) return undefined;
+  if (!holdsNames(op)) return undefined;
+  return implicitFunction(op, place);
 }
 
 /**
@@ -4445,6 +4478,7 @@ export function canonicalCallbackOperand(
   }
 ): Expression | undefined {
   if (op === undefined) return undefined;
+  const implicit = arity && implicitFunction(op, functionPlace(arity));
   // An accepted callback, with the arity check applied when the caller wired
   // one. The check declines (returns `undefined`) whenever the operand's
   // parameter count is not statically readable.
@@ -4461,6 +4495,8 @@ export function canonicalCallbackOperand(
     if (arityErr !== undefined) return arityErr;
     return callbackCompatibilityError(fn, arity) ?? fn;
   };
+  if (isFunction(implicit, 'Function')) return accept(implicit);
+  if (implicit) return implicit;
   const fn = canonicalFunctionLiteral(op);
   // The operand a canonical handler REJECTS is replaced by the error, which is
   // how such a handler reports one, so the diagnostic matches the eager
@@ -4614,6 +4650,25 @@ const BUILTIN_FOLD_HEADS: ReadonlySet<string> = new Set([
   'Max',
 ]);
 
+/** Whether `op` can be the value that the parameter `index` of `sig` takes in place of
+ * a function: `partition(xs, 2 * k)` has the size `2 * k`, and
+ * `partition(xs, x > 2)` a predicate. */
+function isValueOfSlot(
+  sig: Type | undefined,
+  index: number,
+  op: Expression
+): boolean {
+  if (typeof sig !== 'object' || sig.kind !== 'signature') return false;
+  const slot = sig.args?.[index]?.type;
+  if (typeof slot !== 'object' || slot.kind !== 'union') return false;
+  const values = slot.types.filter((t) => !isSubtype(t, 'function'));
+  return (
+    values.length > 0 &&
+    !isFunction(op, 'Function') &&
+    values.some((t) => !provablyDisjoint(op.type.type, t))
+  );
+}
+
 /**
  * Canonical handler for an EAGER operator with a `function` parameter slot at
  * `index`: desugar a shorthand function operand (see
@@ -4641,17 +4696,21 @@ function canonicalFunctionSlot(
   supply?: CallbackSupply | ReadonlyArray<CallbackSupply>
 ): Expression {
   const xs = flatten(ops);
-  const fn =
-    xs[index] && isOrderingType(xs[index].type.type)
-      ? undefined
-      : shorthandFunctionOperand(xs[index]);
-  const args = fn === undefined ? xs : xs.map((x, i) => (i === index ? fn : x));
-
   // The declared signature, read from the definition rather than restated
   // here, so the two can't drift apart.
   const def = ce.lookupDefinition(operator);
   const opDef = def && 'operator' in def ? def.operator : undefined;
   const sig = opDef ? opDef.signature.type : undefined;
+  const place = supply && functionPlace({ operator, supply });
+  const fn =
+    xs[index] &&
+    (isOrderingType(xs[index].type.type) ||
+      isValueOfSlot(sig, index, xs[index]))
+      ? undefined
+      : ((place && implicitCallback(xs[index], place)) ??
+        shorthandFunctionOperand(xs[index]));
+  const args = fn === undefined ? xs : xs.map((x, i) => (i === index ? fn : x));
+
   // The strip-before-validate policy (§3.B of the missing-value typing
   // design) is read from the SAME definition as the signature, so this seam
   // decides an operand carrying a `missing` arm exactly as the default
@@ -7763,9 +7822,7 @@ function setComprehensionShape(ops: ReadonlyArray<Expression>): {
       (x) =>
         x === membership ||
         memberOf(x) === undefined ||
-        (memberOf(x) === variable &&
-          isFunction(x) &&
-          !x.op2.has(variable))
+        (memberOf(x) === variable && isFunction(x) && !x.op2.has(variable))
     )
   )
     return {
@@ -13258,6 +13315,18 @@ function readsEmptyRowsAsPointRows(t: Type): boolean {
   return isNestedPointCollectionType(t) || isBroadcastablePointType(t);
 }
 
+// Whether `e`, which is not evaluated further, can still be a point: its type is not
+// known, or is one that a sum of a point and an unknown operand has.
+const couldBePoint = (e: Expression): boolean =>
+  !isFunction(e, 'List') &&
+  e.isValid &&
+  !isAbsentSymbol(e) &&
+  (e.type.isUnknown || (!e.type.matches('number') && holdsTuple(e.type.type)));
+
+const holdsTuple = (t: Type): boolean =>
+  isTupleShapedType(t) ||
+  (typeof t === 'object' && t.kind === 'union' && t.types.some(holdsTuple));
+
 // The element that decides how a point accessor reads the collection `xs`:
 // the first present element (`firstPresentElement`) that is not an empty row
 // (`isEmptyRow`), or the first present element when every element is an
@@ -13272,7 +13341,8 @@ function readsEmptyRowsAsPointRows(t: Type): boolean {
 // in `compilation/javascript-runtime.ts`).
 function firstDecidingElement(xs: Expression): Expression | undefined {
   const first = firstPresentElement(xs);
-  if (first === undefined || !isEmptyRow(unrestricted(first))) return first;
+  if (first === undefined) return first;
+  if (!isEmptyRow(unrestricted(first))) return first;
   for (const e of xs.each()) {
     if (isAbsentSymbol(e) || !e.isValid) continue;
     if (!isEmptyRow(unrestricted(e))) return e;
@@ -13426,7 +13496,7 @@ function pointComponentOf(
   // a scalar `5` in `[(1, 2), 5]` has no coordinate to stay symbolic about,
   // and wrapping it as `PointY(5)` would plant an invalid application in the
   // coordinate list where the absence marker belongs.
-  if (!isPointLike(e)) return absenceMarker(ce, e);
+  if (!isPointLike(e) && !couldBePoint(e)) return absenceMarker(ce, e);
   // The arity of a point that may be absent is that of its tuple arm (see
   // `isPointLike`).
   const arity = staticPointArity(stripMissingFromType(e.type.type));
@@ -13666,6 +13736,16 @@ function pointComponentAt(
     // not decide it either when a later element is not empty (see
     // `firstDecidingElement`).
     const first = firstDecidingElement(xs);
+    // `[u, (5, 6)]` is a list of points when `u` is one, and is read by index when
+    // `u` is a number: the read waits for `u`.
+    if (
+      first !== undefined &&
+      isFunction(xs, 'List') &&
+      !isPointLike(unrestricted(first)) &&
+      couldBePoint(first) &&
+      xs.ops.some((x) => isTupleShapedType(x.type.type))
+    )
+      return undefined;
     if (first !== undefined) {
       // When every element is an empty row (`[[], []]`), the value does not
       // tell the readings apart. The declared type of `raw` then decides, as
@@ -17400,7 +17480,6 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       return ce._fn('Contains', adjusted ?? stripped);
     },
     evaluate: ([operand, value], { engine: ce }) => {
-      if (searchedValueStatus(value) === 'undecided') return undefined;
       const searched = membershipSource(operand, value);
       if (searched === undefined) return undefined;
       // The evaluated operand loses the wrappers that `canonical` strips, as
@@ -17426,7 +17505,9 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       const failed = firstFailedElementError(xs);
       if (failed === 'incomplete') return undefined;
       if (failed !== undefined) return failed;
-      return found === undefined ? undefined : ce.False;
+      if (found === undefined || searchMayStillMatch(xs, value))
+        return undefined;
+      return ce.False;
     },
   },
 
@@ -17571,7 +17652,7 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       // shorthand predicate (`Count(xs, _ > 5)`) is boolean-typed, so without
       // this it dispatched as a VALUE and counted occurrences of the inert
       // `_ > 5`. Desugar it to a function literal here, BEFORE the dispatch.
-      // The wildcard is what distinguishes it: a plain boolean value
+      // The parameter is what distinguishes it: a plain boolean value
       // (`Count([True, False, True], True)`) has none and still counts as a
       // value.
       if (ops.length === 2 && isPredicateShorthand(ops[1])) {
@@ -18329,7 +18410,10 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
           isCallbackShaped(last)
         )
           return engine._fn('Map', [
-            engine.typeError('function', first.type, first),
+            // An error stays the first error when the call is read again.
+            isFunction(first, 'Error')
+              ? first
+              : engine.typeError('function', first.type, first),
             ...ops.slice(1).map((c) => c.canonical),
           ]);
         return null;
@@ -24220,7 +24304,6 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       },
     },
     evaluate: ([xs, value], { engine: ce }) => {
-      if (searchedValueStatus(value) === 'undecided') return undefined;
       return indexOfValue(ce, xs, value);
     },
   },
@@ -24317,7 +24400,9 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
         ]);
       for (let i = start - 1; i + pattern.length <= subject.length; i++) {
         if ((i & 0x3ff) === 0) checkDeadline(ce._deadlineFrame);
-        if (matchesSequenceAt(subject, pattern, i))
+        const found = matchesSequenceAt(subject, pattern, i);
+        if (found === undefined) return undefined;
+        if (found)
           return ce.function('Range', [
             ce.number(i + 1),
             ce.number(i + pattern.length),
@@ -24361,11 +24446,14 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       // an empty needle because it has no representable span to return; a
       // boolean needs no span.
       if (pattern.length === 0) return ce.True;
+      let undecided = false;
       for (let i = 0; i + pattern.length <= subject.length; i++) {
         if ((i & 0x3ff) === 0) checkDeadline(ce._deadlineFrame);
-        if (matchesSequenceAt(subject, pattern, i)) return ce.True;
+        const found = matchesSequenceAt(subject, pattern, i);
+        if (found) return ce.True;
+        undecided ||= found === undefined;
       }
-      return ce.False;
+      return undecided ? undefined : ce.False;
     },
   },
 
@@ -24403,7 +24491,8 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       // unrepresentable-empty-span problem does not arise.
       if (pattern.length === 0) return ce.True;
       if (pattern.length > subject.length) return ce.False;
-      return matchesSequenceAt(subject, pattern, 0) ? ce.True : ce.False;
+      const found = matchesSequenceAt(subject, pattern, 0);
+      return found === undefined ? undefined : found ? ce.True : ce.False;
     },
   },
 
@@ -24437,13 +24526,9 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       const [subject, pattern] = operands;
       if (pattern.length === 0) return ce.True;
       if (pattern.length > subject.length) return ce.False;
-      return matchesSequenceAt(
-        subject,
-        pattern,
-        subject.length - pattern.length
-      )
-        ? ce.True
-        : ce.False;
+      const offset = subject.length - pattern.length;
+      const found = matchesSequenceAt(subject, pattern, offset);
+      return found === undefined ? undefined : found ? ce.True : ce.False;
     },
   },
 
@@ -25438,9 +25523,10 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       if (!isWalkableWhenCounted(ops[0])) return undefined;
       const tallied = tally(ops[0]!);
       if (tallied === undefined) return undefined;
-      const [values, counts] = tallied;
+      const { values, counts, undecided } = tallied;
       const failed = failedTallyError(values);
       if (failed !== undefined) return failed;
+      if (undecided) return undefined;
       return ce.tuple(ce.function('List', values), ce.function('List', counts));
     },
   },
@@ -25540,11 +25626,12 @@ export const COLLECTIONS_LIBRARY: SymbolDefinitions = {
       if (ops.length > 1) return uniqueUnderTest(ce, ops[0], ops[1]);
       const tallied = tally(ops[0]!);
       if (tallied === undefined) return undefined;
-      const [values] = tallied;
+      const { values, undecided } = tallied;
       // Whether a failed cell is a duplicate of another element depends on
       // its value, so the answer is its error (`failedTallyError()`).
       const failed = failedTallyError(values);
       if (failed !== undefined) return failed;
+      if (undecided) return undefined;
       // The string arm: `Unique` is eager and has no lazy collection handlers,
       // so the join happens here rather than in
       // `evaluateStringPreservingCollection`. Re-segmentation caveat:
@@ -29886,7 +29973,8 @@ function parseSetComprehension(
     body,
     variable,
     domain: canon(domain),
-    condition: filters.length > 1 ? body.engine._fn('And', filters) : filters[0],
+    condition:
+      filters.length > 1 ? body.engine._fn('And', filters) : filters[0],
   };
 }
 
@@ -30714,12 +30802,18 @@ function uniqueUnderTest(
 
 /** The distinct elements of `collection` and the count of each, or
  * `undefined` when the walk does not give every element (see
- * {@link eagerElementWalk}). */
-function tally(
-  collection: Expression
-): [ReadonlyArray<Expression>, number[]] | undefined {
+ * {@link eagerElementWalk}). `undecided` when two of the distinct elements can
+ * still become the same (`mayBecomeSame()`). */
+function tally(collection: Expression):
+  | {
+      values: ReadonlyArray<Expression>;
+      counts: number[];
+      undecided: boolean;
+    }
+  | undefined {
   const values: Expression[] = [];
   const counts: number[] = [];
+  let undecided = false;
   const walk = eagerElementWalk(collection);
   if (walk === undefined) return undefined;
 
@@ -30733,13 +30827,14 @@ function tally(
     const index = indexOf(op);
     if (index >= 0) counts[index]++;
     else {
+      undecided ||= values.some((v) => mayBecomeSame(v, op));
       values.push(op);
       counts.push(1);
     }
   }
   if (!walk.complete) return undefined;
 
-  return [values, counts];
+  return { values, counts, undecided };
 }
 
 /**

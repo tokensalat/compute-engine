@@ -1,6 +1,6 @@
 import { isSolverHead, preserveConstruction } from './quotation.js';
 import { readingNames } from './computed-name.js';
-import { isLiteralUnitOperand, pendingFormula } from './operand-evaluation.js';
+import { isLiteralUnitOperand } from './operand-evaluation.js';
 import { joinedSliceCount, staticSliceCount } from './static-slice-count.js';
 import { exactSourceOf, typeWithFacts } from './constraint-subject.js';
 import {
@@ -68,6 +68,7 @@ import { matchesSymbol } from '../../math-json/utils.js';
 import { moduleOfName } from '../module-registry.js';
 import { walkInvariantValue } from './walk-invariant-values.js';
 import { sharedJsonOf } from './shared-json.js';
+import { namedLimitAsWritten } from './named-variable.js';
 import {
   detachEagerSourceValues,
   keptEagerSourceValue,
@@ -249,9 +250,10 @@ import {
   countBeforeListing,
   listFiniteUncountedCollection,
   walkedElements,
-  holdsConditionalValue,
   isBroadcastCollectionType,
   isDrawFreeBroadcast,
+  mayBecomeSame,
+  searchMayStillMatch,
   isFiniteIndexedCollection,
   isFiniteBroadcastParticipant,
   isPointListArgumentType,
@@ -407,8 +409,6 @@ import {
   binderBoundAt,
   bindsStatementTargets,
   implicitFormulaVariables,
-  implicitFormulaParameters,
-  writeImplicitVariables,
   integralPointVariables,
   rawClauseOrdering,
   type DeclaredBinders,
@@ -692,7 +692,6 @@ import {
   callableApplication,
   capturedValueMismatchNow,
   exactArgumentSources,
-  boundInCaller,
   freeNamesForSubs,
   sameNamesIn,
   heldBlockUndecidedLocals,
@@ -1376,6 +1375,16 @@ function holdsUnboundedElementMemo(
  */
 type ResultErrorRule =
   'selecting' | 'operand' | 'invalid-node' | 'refused-source';
+
+/** Whether `exp` is a fraction with an even numerator and an odd denominator. */
+function isEvenOverOdd(exp: Expression): boolean {
+  return (
+    isNumber(exp) &&
+    exp.isRational === true &&
+    exp.numerator.isEven === true &&
+    exp.denominator.isOdd === true
+  );
+}
 
 /** What `BoxedFunction._prepareHandlerCall()` computed for the call of the
  * `evaluate` handler of a node. */
@@ -3184,7 +3193,11 @@ export class BoxedFunction
     // The structural form of a list of numbers is the list. The JSON of each
     // number is written from the store, without boxing the usual ones.
     const s = store === undefined ? this.structural : undefined;
-    const canonicalOps = isFunction(s) ? s.ops : store ? [] : this._ops;
+    const written = isFunction(s) ? s.ops : store ? [] : this._ops;
+    const canonicalOps =
+      this._operator === 'Limit'
+        ? (namedLimitAsWritten(written) ?? written)
+        : written;
     const ops =
       this._operator === 'Program'
         ? programSourceOrder(this)
@@ -4277,42 +4290,11 @@ export class BoxedFunction
     }
     if (binderView !== undefined && capture !== 'insert') {
       const captured = capturedNames(this, sub, binderView);
-      // A non-canonical `Limit`, `NLimit`, `ND`, `NIntegrate` or
-      // `Integrate` that writes no variable binds the variables that it
-      // chooses from its formula (`implicitFormulaParameters()`,
-      // `binding-sites.ts`). The rename cannot rename a variable that the
-      // node does not write, so the node writes its variables first
-      // (`writeImplicitVariables()`), and the substitution is done into that
-      // node, whose function literal renames its parameter:
-      // `Limit(y·z, 1)` with `z` replaced by `y` is
-      // `Limit(Function(y_1·y, y_1), 1)`, whose value is `y`. A node that
-      // cannot be written (`undefined`) goes on to the rename below.
-      const params =
-        captured === undefined || this.isCanonical
-          ? undefined
-          : implicitFormulaParameters(this);
-      if (
-        params !== undefined &&
-        captured!.names.some((name) => params.includes(name))
-      ) {
-        const structural =
-          options?.canonical === undefined && this.isStructural;
-        // The node is rebuilt with the function it was written with
-        // (`withCallableBinding()`), as below.
-        const result = withCallableBinding(this, () =>
-          writeImplicitVariables(this, structural ? 'structural' : 'raw')?.subs(
-            sub,
-            structural ? { canonical: undefined } : options
-          )
-        );
-        if (result !== undefined) return result;
-      }
       if (captured !== undefined) {
         const renamed = renameCapturingBinder(
           this,
           captured.names,
-          captured.values,
-          binderView.readsFunctionBody
+          captured.values
         );
         // A rename that leaves a capturing name (a name that the rename
         // does not see as bound) is not used: the substitution into it
@@ -4420,9 +4402,6 @@ export class BoxedFunction
         return rebuild();
       return this.engine._inScope(home, rebuild);
     }
-
-    if (options.canonical === true && pendingFormula(this))
-      sub = boundForPendingFormula(this, sub);
 
     // A non-canonical (held) child of a canonical parent — e.g. the index
     // symbol of `Limits`, held by `lazy` so it is never canonicalized — must
@@ -4548,30 +4527,6 @@ export class BoxedFunction
               !structuralForm && options!.canonical === false
             );
           });
-
-    // A non-canonical `Limit`, `NLimit`, `ND`, `NIntegrate` or `Integrate`
-    // that writes no variable chooses its variables from the candidates of
-    // its formula in sorted order (`implicitFormulaParameters()`,
-    // `binding-sites.ts`). A replacement can bring in a candidate that sorts
-    // before them: `Limit(y·z, 1)` with `z` replaced by `a` would choose `a`
-    // in `y·a`. The node then writes its variables first
-    // (`writeImplicitVariables()`), and the substitution is done into that
-    // node: `Limit(Function(y·a, y), 1)`, whose value is `a`. The variable of
-    // an indefinite limit, which the node does not bind, is written in its
-    // limit, so that its replacement is applied at a point, as for
-    // `Integrate(f, Limits(y, Nothing, Nothing))`.
-    // The node is rebuilt with the function it was written with, as below
-    // (`withCallableBinding()`).
-    if (!this.isCanonical && ops[0] !== undefined && ops[0] !== this._ops[0]) {
-      const written = withCallableBinding(this, () => {
-        const node = writtenImplicitVariables(this, ops, structuralForm);
-        return node?.subs(
-          sub,
-          structuralForm ? { canonical: undefined } : options
-        );
-      });
-      if (written !== undefined) return written;
-    }
 
     const form = structuralForm
       ? 'structural'
@@ -4752,27 +4707,6 @@ export class BoxedFunction
         KEPT_BINDINGS.set(raw, def);
         return;
       }
-  }
-
-  map(
-    fn: (x: Expression) => Expression,
-    options?: { canonical: CanonicalOptions; recursive?: boolean }
-  ): Expression {
-    if (
-      (options?.canonical ?? this.isCanonical) !== true ||
-      !pendingFormula(this)
-    )
-      return super.map(fn, options);
-    const home = this.localScope?.parent;
-    // The operands are raw, and the rebuilt node reads their names in the scope
-    // where the formula was written. An expression that `fn` makes reads its
-    // names in the current scope.
-    return super.map((x) => {
-      const result = fn(x);
-      return result === x || (isFunction(x) && x.isCanonical)
-        ? result
-        : boundInCaller(home, result, x);
-    }, options);
   }
 
   replace(
@@ -5567,7 +5501,11 @@ export class BoxedFunction
       // the fail-open bug (`2·ln(b)` instead of `2·ln|b|`). Independent of the
       // branch cut. Requires a real-eligible base (bail on a declared-complex
       // one, SYM P0-4 / D4).
-      if (exp.isEven === true && isEligibleRealRewrite(b))
+      // `b^(2/3)` is `(∛b)^2`, which is not negative either.
+      if (
+        (exp.isEven === true || isEvenOverOdd(exp)) &&
+        isEligibleRealRewrite(b)
+      )
         return exp.mul(this.engine._fn('Abs', [b]).ln(base));
       // ln(bⁿ) → n·ln(b) for a non-even exponent: the documented generic-real
       // convention (D4) — fire for a real-eligible base unless it is provably on
@@ -16896,7 +16834,10 @@ function regroupConditionalCells(
   wholeConditions: ReadonlyArray<Expression>,
   held: boolean
 ): Expression {
-  if (!isFunction(x, 'List') || !holdsConditionalCell(x)) return x;
+  // Data holds no conditional cell. The answer is kept with the list, and a loop
+  // that appends to a list continues it (`_continueAnswersOf()`).
+  if (!isFunction(x, 'List') || x._isValueData() || !holdsConditionalCell(x))
+    return x;
   const memo: OutcomesMemo = { lists: new Map(), repeated: false };
   const outcomes = listOutcomes(ce, x, held, memo);
   if (outcomes === undefined || outcomes.conditions.length === 0) return x;
@@ -29822,7 +29763,6 @@ function awaitsHostCollection(x: Expression): boolean {
  * element that is the same value as the searched value (`isSameValue()`),
  * for a finite collection whose elements can be walked. `undefined` when the
  * search is left to the handler: `view` is not such a collection, the
- * searched value holds a condition (the search is undecided), the
  * collection is not finite, or the host gave a synchronous facet that the
  * handler searches with (`contains` for `Contains`, `indexOf` for
  * `IndexOf`, `indexWhere` for both): the walk would answer differently
@@ -29840,7 +29780,6 @@ function hostSearchRead(
   const handlers = view.operatorDefinition?.collection;
   if (handlers === undefined || isLibraryOperator(view)) return undefined;
   const target = ops[1];
-  if (holdsConditionalValue(target)) return undefined;
   const containsAsync =
     operator === 'Contains' ? handlers.containsAsync : undefined;
   if (containsAsync === undefined) {
@@ -29885,7 +29824,8 @@ function hostSearchRead(
  * cell when an element can be one, otherwise `False`; `IndexOf` gives the
  * position of the first element that is the same value as `target` or is a
  * failed cell (its error then), and `0` at the end. `null` when the walk
- * missed elements or reached `iterationLimit`.
+ * missed elements or reached `iterationLimit`, or when an element can still
+ * become `target` (`mayBecomeSame()`).
  */
 function* hostSearchSteps(
   operator: string,
@@ -29908,8 +29848,10 @@ function* hostSearchSteps(
       hostHandlerOptions(ce, route)
     )) as unknown as boolean | undefined;
     if (found === true) return ce.True;
-    if (found === false)
-      return mayHoldFailedElement(view) ? undefined : ce.False;
+    if (found === false) {
+      if (mayHoldFailedElement(view)) return undefined;
+      return searchMayStillMatch(view, target) ? null : ce.False;
+    }
     return null;
   }
   const walk = view._eachSteps(route);
@@ -29925,6 +29867,7 @@ function* hostSearchSteps(
   };
   let ended = false;
   let failed: Expression | undefined;
+  let undecided = false;
   try {
     for (let i = 1; ; i++) {
       const r = yield* pullElement(walk, step);
@@ -29938,9 +29881,11 @@ function* hostSearchSteps(
       if (operator === 'IndexOf') {
         if (failure !== undefined) return failure;
         if (isSameValue(x, target)) return ce.number(i);
+        if (mayBecomeSame(x, target)) return null;
       } else {
         if (isSameValue(x, target)) return ce.True;
         failed ??= failure;
+        undecided ||= mayBecomeSame(x, target);
       }
     }
   } catch (e) {
@@ -29955,7 +29900,8 @@ function* hostSearchSteps(
     if (!ended) step(() => walk.return?.(undefined));
   }
   if (operator === 'IndexOf') return ce.Zero;
-  return failed !== undefined && mayHoldFailedElement(view) ? failed : ce.False;
+  if (failed !== undefined && mayHoldFailedElement(view)) return failed;
+  return undecided ? null : ce.False;
 }
 
 /** The searches of an element, which are not read on the asynchronous
@@ -32219,34 +32165,6 @@ function withProvedAbsentDomains(
 }
 
 /**
- * The non-canonical node `node` with the variables that it chooses from its
- * formula written (`writeImplicitVariables()`, `binding-sites.ts`), when the
- * node rebuilt from the substituted operands `ops` would choose other
- * variables (`implicitFormulaParameters()`), or `undefined`. `Limit(y·z, 1)`
- * with `z` replaced by `a` gives `Limit(Function(y·z, y), 1)`, into which
- * `subs()` then substitutes. The node is raw, or structural for a structural
- * `node`.
- */
-function writtenImplicitVariables(
-  node: Expression,
-  ops: ReadonlyArray<Expression>,
-  structural: boolean
-): Expression | undefined {
-  const params = implicitFormulaParameters(node);
-  if (params === undefined || !isFunction(node)) return undefined;
-  const rebuilt = implicitFormulaParameters(
-    node.engine.function(node.operator, [...ops], { form: 'raw' })
-  );
-  if (
-    rebuilt !== undefined &&
-    rebuilt.length === params.length &&
-    rebuilt.every((p, i) => p === params[i])
-  )
-    return undefined;
-  return writeImplicitVariables(node, structural ? 'structural' : 'raw');
-}
-
-/**
  * The names a node binds, as `subs()` reads them: every name the node binds
  * (`names`), the names in scope in its operand `i` (`namesIn(i)`), the
  * clause ordering (`binders`) that `ownIndexClauseAt()` reads, and whether a
@@ -32674,35 +32592,6 @@ function enclosingScopeOf(expr: Expression): Scope | undefined {
   for (let scope: Scope | null = home; scope !== current; scope = scope.parent)
     if (scope === null || !_enteredScopes.includes(scope)) return undefined;
   return home;
-}
-
-/**
- * The substitution for the operands of `expr`, a pending formula
- * (`pendingFormula()`). These operands are raw, and the rebuilt node reads their
- * names in the scope where the formula was written. The free names of a
- * replacement denote the names of the current scope, so a name of a replacement
- * that has another definition where the formula was written is bound here
- * (`boundInCaller()`). With `k` declared again in the current scope,
- * `Integrate(y, Limits(x, 0, z))` with `z` replaced by `k` reads the `k` of the
- * current scope. Returns `sub` itself when no replacement has such a name.
- */
-function boundForPendingFormula(
-  expr: Expression,
-  sub: Substitution
-): Substitution {
-  const home = expr.localScope?.parent;
-  if (!home || home === expr.engine.context.lexicalScope) return sub;
-  // A replacement that is not put in the node is not bound.
-  const free = freeNamesForSubs(expr, false);
-  let result: Substitution | undefined;
-  for (const { key, value } of replacementFreeNames(expr.engine, sub)) {
-    if (!free.has(key)) continue;
-    const bound = boundInCaller(home, value);
-    if (bound === value) continue;
-    result ??= { ...sub };
-    result[key] = bound;
-  }
-  return result ?? sub;
 }
 
 /**

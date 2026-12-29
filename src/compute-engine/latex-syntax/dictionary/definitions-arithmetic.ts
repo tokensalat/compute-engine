@@ -1913,14 +1913,14 @@ function parseFraction(
     // as the element access (`At(n, 0)` from `∂n_{0}` when `n` is a list),
     // because a marker in the numerator gives the differentiand. In the
     // denominator, the term is a variable: the new name `n_0` (see
-    // `Parser.binderSymbol()`), in an order pair (`["Set", v, n]`, see
+    // `Parser.binderSymbol()`), in an order pair (`["List", v, n]`, see
     // `derivativeOrder()`) too.
     const variable = (v: MathJsonExpression): MathJsonExpression => {
-      if (operator(v) !== 'Set') return parser.binderSymbol(v) ?? v;
+      if (operator(v) !== 'List') return parser.binderSymbol(v) ?? v;
       const name = parser.binderSymbol(operand(v, 1)) ?? null;
       return name === null || name === symbol(operand(v, 1))
         ? v
-        : (['Set', name, ...operands(v).slice(1)] as MathJsonExpression);
+        : (['List', name, ...operands(v).slice(1)] as MathJsonExpression);
     };
     const vars: MathJsonExpression[] = [];
     for (let i = 0; i < denomTerms.length; i++) {
@@ -1957,13 +1957,13 @@ function parseFraction(
     // own (`∂²f/∂x` reads as `∂²f/∂x²`). When the denominator has several
     // variables, a numerator degree that does not match their number
     // (`∂⁵f/∂x∂y`) is ignored, and the result is `D(f, x, y)`.
-    // A variable that is an order pair (`["Set", x, n]`, see
+    // A variable that is an order pair (`["List", x, n]`, see
     // `derivativeOrder()`) has a count of its own. A symbolic numerator
     // degree is the order of the variable: `∂ⁿf/∂x` is `D(f, {x, n})`.
     const markerOrder = operand(numerMarker, 2);
     if (
       vars.length === 1 &&
-      operator(vars[0]) !== 'Set' &&
+      operator(vars[0]) !== 'List' &&
       markerOrder !== null &&
       markerOrder !== 'Nothing'
     )
@@ -1975,7 +1975,7 @@ function parseFraction(
       // also in the operand
       const names = new Set<string>();
       for (const v of vars) {
-        const name = symbol(operator(v) === 'Set' ? operand(v, 1) : v);
+        const name = symbol(operator(v) === 'List' ? operand(v, 1) : v);
         if (name !== null) names.add(name);
       }
       fn = parser.rebindSubscripts(fn, names) ?? fn;
@@ -2121,7 +2121,7 @@ function parseFraction(
         n <= MAX_NESTED_DERIVATIVE_ORDER
       )
         for (let i = 1; i < n; i++) vars.push(vars[0]);
-      else vars[0] = ['Set', vars[0], numerOrder];
+      else vars[0] = ['List', vars[0], numerOrder];
     }
 
     if (vars.length > 0) {
@@ -2132,7 +2132,7 @@ function parseFraction(
       // collection are that variable (see `collectVars()` above)
       const names = new Set<string>();
       for (const v of vars) {
-        const name = symbol(operator(v) === 'Set' ? operand(v, 1) : v);
+        const name = symbol(operator(v) === 'List' ? operand(v, 1) : v);
         if (name !== null) names.add(name);
       }
       fn = parser.rebindSubscripts(fn, names) ?? fn;
@@ -3213,6 +3213,41 @@ const parseNegate = numberListHandler(
     return ['Negate', rhs];
   }
 );
+
+/** Whether `body` reads a name other than `variable` that can hold a formula. The
+ * operator of a call is not one: a function runs with its own variables. */
+function readsAnotherName(
+  body: MathJsonExpression | null,
+  variable: string | null
+): boolean {
+  if (body === null) return false;
+  const name = symbol(body);
+  if (name !== null)
+    return name !== variable && !ALWAYS_DECLARED_CONSTANTS.has(name);
+  return operands(body).some((x) => readsAnotherName(x, variable));
+}
+
+/** The LaTeX of the limit of `body` as `variable` tends to `point`. A direction
+ * (1 or -1) is a `^{+}` or `^{-}` marker on the point. */
+function serializeLimit(
+  serializer: Serializer,
+  body: MathJsonExpression | null,
+  variable: MathJsonExpression | null,
+  point: MathJsonExpression | null,
+  direction: MathJsonExpression | null
+): string {
+  const dir = machineValue(direction);
+  const marker = dir === 1 ? '^{+}' : dir === -1 ? '^{-}' : '';
+  return joinLatex([
+    '\\lim_{',
+    serializer.serialize(variable),
+    '\\to',
+    serializer.serialize(point) + marker,
+    '}',
+    // The body of the notation stops at a sum.
+    serializer.wrap(body, MULTIPLICATION_PRECEDENCE),
+  ]);
+}
 
 export const DEFINITIONS_ARITHMETIC: LatexDictionary = [
   // Constants
@@ -4441,14 +4476,11 @@ export const DEFINITIONS_ARITHMETIC: LatexDictionary = [
       // The body stops at the end of a `cases` or matrix cell, and before
       // the differential of an integral, as for a big operator
       // (`endsTabularCell`, `parseBigOperatorBody()`).
-      const expr = parseBigOperatorBody(
-        parser,
-        operatorStart,
-        (atDifferential) =>
-          parser.parseExpression({
-            minPrec: MULTIPLICATION_PRECEDENCE,
-            condition: (p) => endsTabularCell(p.peek) || atDifferential(p),
-          })
+      let expr = parseBigOperatorBody(parser, operatorStart, (atDifferential) =>
+        parser.parseExpression({
+          minPrec: MULTIPLICATION_PRECEDENCE,
+          condition: (p) => endsTabularCell(p.peek) || atDifferential(p),
+        })
       );
       if (!expr) return null;
       // A variable spelled as a subscript on an indexed collection (`n_{0}`
@@ -4476,29 +4508,29 @@ export const DEFINITIONS_ARITHMETIC: LatexDictionary = [
       // the marker of the last term onto the whole point. Only the limit point
       // is read this way: elsewhere, `1^+` keeps its meaning.
       const [point, direction] = liftDirectionMarker(operand(base, 2));
-      // Keep a single formula name visible to Limit. Wrapping it in a
-      // Function would turn it into a literal coefficient (CE-3850).
+      if (limitVar !== null && symbol(operand(base, 1)) === null)
+        expr = parser.rebindSubscripts(expr, new Set([limitVar])) ?? expr;
+      // The notation names the variable, as `Limit(e, x, a)` does. A constant in
+      // the second operand of `Limit` is a point.
       const name = symbol(expr);
+      // A bare `N` or `D` in a formula is a letter: the value of the function
+      // `x => N`.
+      const isLetter = name === 'N' || name === 'D';
       if (
         point !== null &&
-        name &&
-        limitVar &&
-        name !== limitVar &&
-        !parser.isLibraryFunction(name) &&
-        !parser.resolveSymbol(name)?.type.matches('function')
+        limitVar !== null &&
+        !['Pi', 'ExponentialE', 'ImaginaryUnit'].includes(limitVar) &&
+        operator(expr) !== 'Function' &&
+        (!isLetter || name === limitVar)
       )
         return direction === undefined
           ? ['Limit', expr, limitVar, point]
           : ['Limit', expr, limitVar, point, direction];
-      const fn = (
-        limitVar !== null && symbol(operand(base, 1)) === null
-          ? [
-              'Function',
-              parser.rebindSubscripts(expr, new Set([limitVar])) ?? expr,
-              limitVar,
-            ]
-          : ['Function', expr, operand(base, 1)]
-      ) as MathJsonExpression;
+      const fn: MathJsonExpression = [
+        'Function',
+        expr,
+        limitVar ?? operand(base, 1)!,
+      ];
       if (direction === undefined)
         return ['Limit', fn, point] as MathJsonExpression;
       return ['Limit', fn, point, direction] as MathJsonExpression;
@@ -4510,30 +4542,33 @@ export const DEFINITIONS_ARITHMETIC: LatexDictionary = [
       // function or holds a formula, `InverseFunction(Sin)`, the body of a
       // `Limit` that is not canonical) is written as a call of `Limit`, which
       // reads back as the same operand: `\mathrm{Limit}(\sin, 0)`.
+      const isNamed =
+        nops(expr) >= 3 &&
+        operator(fn) !== 'Function' &&
+        symbol(operand(expr, 2)) !== null &&
+        (symbol(fn) === null || symbol(fn) === symbol(operand(expr, 2)));
+      if (isNamed)
+        return serializeLimit(
+          serializer,
+          fn,
+          operand(expr, 2),
+          operand(expr, 3),
+          operands(expr)[3] ?? null
+        );
       if (operator(fn) !== 'Function')
         return serializer.serializeFunction(expr);
       const fnVar = operand(fn, 2);
-      // The literal has its own binding. A bare name in limit notation
-      // would read its assignment on the next parse.
-      const body = operand(fn, 1);
-      const name = symbol(
-        operator(body) === 'Block' && nops(body) === 1 ? operand(body, 1) : body
-      );
-      if (name && name !== symbol(fnVar))
+      // The parameter of the literal is a variable of its own. The notation names its
+      // variable, which is also the `x` of a formula that another name holds.
+      if (readsAnotherName(operand(fn, 1), symbol(fnVar)))
         return serializer.serializeFunction(expr);
-      const to = operand(expr, 2);
-      // A direction operand (1 / -1) serializes as a `^{+}` / `^{-}` marker
-      // on the limit point.
-      const dir = machineValue(operand(expr, 3));
-      const dirMarker = dir === 1 ? '^{+}' : dir === -1 ? '^{-}' : '';
-      return joinLatex([
-        '\\lim_{',
-        serializer.serialize(fnVar),
-        '\\to',
-        serializer.serialize(to) + dirMarker,
-        '}',
-        serializer.serialize(operand(fn, 1)),
-      ]);
+      return serializeLimit(
+        serializer,
+        operand(fn, 1),
+        fnVar,
+        operand(expr, 2),
+        operand(expr, 3)
+      );
     },
   },
 
