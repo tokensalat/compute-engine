@@ -247,6 +247,12 @@
 
 ### Resolved Issues
 
+- **A stack overflow no longer leaves the engine in a root construction.** After
+  a `simplify()` overflowed the stack, every later boxing treated itself as nested
+  and never cleaned up its units, so solving `x + 1 = foo(1)` gave `-1 + foo(1)`
+  instead of no roots. The cleanup of a root construction now resets its state before
+  it calls anything, so the engine is left clean at any stack depth (ce-cix).
+
 - **The derivative of `f(x)` has every term when a function literal in the body of
   `f` reads the parameter `x`.** With
   `function f(x) { sum(map(t => t*x^2, [1,2]))+x }`, `D(f(x), x)` was `1` and is now
