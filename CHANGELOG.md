@@ -262,6 +262,11 @@
 
 ### Resolved Issues
 
+- **`simplify` of an odd root of a negative radicand with no visible sign no longer
+  loops or throws.** `Multiply(-1/2 + sqrt(3)/2 i, Negate(Power(Negate(Sin(10pi/9)), 1/3)))`
+  now simplifies and keeps its value. `Root(sin 4, 3)` stays as written; `Root(-2, 3)`
+  and `Root(-sin 1, 3)` still extract the sign.
+
 - **`solve` returns every complex root of `x^n = c` with its imaginary part.**
   `simplify` dropped the imaginary part of an exact complex radical coefficient
   such as `(√2 + i√2)·2^(3/4)`. With `x^4 = -8`, the solutions were not roots; with
