@@ -85,11 +85,9 @@ describe('a step or a kink at the limit point', () => {
   const u = div(1, 'x');
   const twice = times(2, pow('x', 2));
 
-  // The series reads a step at the point itself, so it gives no value.
-  test('a step is not decided', () => {
-    expect(limitOf(minus('x', times(pow('x', 2), ['Ceil', u])))).toMatch(
-      /^lim/
-    );
+  // `⌈1/x⌉` is 1 for every large x, although `⌈0⌉` is 0 (CE-5386).
+  test('a step is read on the side of its operand', () => {
+    expect(limitOf(minus('x', times(pow('x', 2), ['Ceil', u])))).toBe('-oo');
   });
 
   // `|·|` with a sign that is proved for large x is dropped instead.
