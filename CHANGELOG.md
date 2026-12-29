@@ -11,6 +11,11 @@
   keep their rewrites. The Fungrim rule `fungrim:4d6416` declines a negative
   base for the same reason.
 
+- **`solve` of an equation that is true for every `x` gives `null`.** With
+  `a := 0` assigned, `a(x - 1)^2 = 0` gave `[1]` and `a(x - 1) = 0` gave `[]`;
+  both now give `null`, since every `x` is a solution. An equation that is false
+  for every `x` still gives `[]`.
+
 ### Performance
 
 - **A limit at infinity of a difference of square roots is found faster.**
