@@ -4,11 +4,7 @@ import {
   isEligibleRealRewrite,
   onBranchCut,
 } from '../function-properties/index.js';
-import {
-  asRational,
-  exactRationalExponent,
-  toBigint,
-} from '../boxed-expression/numerics.js';
+import { asRational, toBigint } from '../boxed-expression/numerics.js';
 import { gcd } from '../numerics/numeric-bigint.js';
 import { ExactNumericValue } from '../numeric-value/exact-numeric-value.js';
 import {
@@ -87,26 +83,6 @@ const EXP_OF_LOG_SUM_LABELS = new Set([
   'e^(ln(x) + y) -> x * e^y',
   'e^(log_c(x) + y) -> x^{1/ln(c)} * e^y',
 ]);
-
-/**
- * True when `a^p` is a principal power that the engine reads as a real root,
- * and the value of `a^p` differs from the one of the rewrite that the caller
- * is about to make: `a` is known negative and `p` a rational with an odd
- * denominator greater than 1. `e^{ln(-8)/3}` is 2·e^{iπ/3}, while the engine
- * reads `(-8)^{1/3}` as -2. A rewrite into `a^p` declines in that case. An
- * even denominator is not declined (`(-8)^{1/4}` is the principal value),
- * and neither is an exponent that is not a rational literal.
- */
-function isNegativeOddRootPower(
-  a: Expression,
-  p: Expression | undefined
-): boolean {
-  if (p === undefined || a.isNegative !== true) return false;
-  const r = exactRationalExponent(p);
-  if (r === undefined) return false;
-  const [, den] = r;
-  return BigInt(den) !== 1n && BigInt(den) % 2n === 1n;
-}
 
 /**
  * For the terms of an exponent `Add`, the product of the arguments of the
@@ -1003,7 +979,6 @@ function simplifyLogCore(x: Expression): RuleStep | undefined {
             otherFactors.length === 1
               ? otherFactors[0]
               : ce._fn('Multiply', [...otherFactors]);
-          if (isNegativeOddRootPower(factor.op1, y)) continue;
           return {
             value: factor.op1.pow(y),
             because: 'e^(ln(x) * y) -> x^y',
@@ -1018,8 +993,7 @@ function simplifyLogCore(x: Expression): RuleStep | undefined {
       exp.operator === 'Divide' &&
       isFunction(exp) &&
       exp.op1?.operator === 'Ln' &&
-      isFunction(exp.op1) &&
-      !isNegativeOddRootPower(exp.op1.op1, ce.One.div(exp.op2))
+      isFunction(exp.op1)
     ) {
       return {
         value: exp.op1.op1.pow(ce.One.div(exp.op2)),
@@ -1070,7 +1044,6 @@ function simplifyLogCore(x: Expression): RuleStep | undefined {
             otherFactors.length === 1
               ? otherFactors[0]
               : ce._fn('Multiply', [...otherFactors]);
-          if (isNegativeOddRootPower(factor.op1, y)) continue;
           return {
             value: factor.op1.pow(y),
             because: 'c^(log_c(x) * y) -> x^y',
@@ -1085,8 +1058,7 @@ function simplifyLogCore(x: Expression): RuleStep | undefined {
       exp.op1?.operator === 'Log' &&
       isFunction(exp.op1) &&
       exp.op1.op2?.isSame(base) &&
-      isMergeable(base) &&
-      !isNegativeOddRootPower(exp.op1.op1, ce.One.div(exp.op2))
+      isMergeable(base)
     ) {
       return {
         value: exp.op1.op1.pow(ce.One.div(exp.op2)),

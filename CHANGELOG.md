@@ -10,15 +10,6 @@
   as in `Intersection({a, b}, {b, d})`, stays unevaluated too: name the elements with
   strings, `{"a", "b"}` (CE-5498).
 
-- **`simplify()` keeps the value of a power of a logarithm of a negative
-  number.** `e^{\ln(-8)/3}` simplified to `-2`, but its value is
-  `1 + 1.732i`, the principal value; the engine reads `(-8)^{1/3}` as the real
-  root. The rewrites `e^{b\ln a} -> a^b` and `c^{b\log_c a} -> a^b` now decline
-  when `a` is known negative and `b` a rational with an odd denominator greater
-  than 1. An even denominator, a base of unknown sign and a symbolic exponent
-  keep their rewrites. The Fungrim rule `fungrim:4d6416` declines a negative
-  base for the same reason.
-
 - **`solve` of an equation that is true for every `x` gives `null`.** With
   `a := 0` assigned, `a(x - 1)^2 = 0` gave `[1]` and `a(x - 1) = 0` gave `[]`;
   both now give `null`, since every `x` is a solution. An equation that is false

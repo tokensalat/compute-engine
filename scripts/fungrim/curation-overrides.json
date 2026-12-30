@@ -149,9 +149,6 @@
  "recompileDivergence": {
   "$comment": "Allowlist for scripts/fungrim/recompile-drift.ts -- the 'no silent drops' gate. The gate full-recompiles the slice and FAILS if any committed simplify rule would be dropped (or any new rule added) without an entry here, so a future silent drop/add is impossible. The artifact is currently FULLY REPRODUCIBLE from compile-rules.ts (the self-test's sign-neutral fallback recovers the rules that only fire within the full rule set), so the lists hold only the entries below, each with its issue -- any other divergence is a real signal to investigate (a self-test false-negative to keep, a dead rule to drop, or a missing rule to add). Keyed by bare entry id.",
   "dropped": {},
-  "added": {},
-  "changed": {
-   "4d6416": "Hand-added guard `not (a < 0)` on the rule that rewrites e^(b ln a) and c^(b log_c a) to a^b. Without it, simplify() of e^(ln(-8)/3) with identities loaded gives -2 instead of the value of N(). The guard must be kept on every regenerate; compile-rules.ts does not emit it, so the change is intentional."
-  }
+  "added": {}
  }
 }
