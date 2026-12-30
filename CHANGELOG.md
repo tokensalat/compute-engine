@@ -2,6 +2,14 @@
 
 ### Behavior Changes
 
+- **`simplify()` keeps the principal value of an exponential of a logarithm of a
+  negative number.** When `a` is known to be non-positive, `e^(b ln a)` is written as
+  `a^b` only if `b` is an integer or a rational with an even denominator. The same
+  holds for `c^(b log_c a)`. A positive base, or a base of unknown sign, is still
+  rewritten: `e^(x ln 5)` gives `5^x` and `e^(x ln y)` gives `y^x`. Examples:
+  `e^(ln(-8)/3)` was `-2` and now keeps the value `1 + 1.73i`; `e^(x ln(-8))` was
+  `(-8)^x` and is now unchanged.
+
 - **A set operation waits while an unknown can change its answer.** With no value for
   `c`, `Length({c, 3})`, `Count({c, 3})`, `Intersection({c, 7}, {3, 7})`,
   `SetMinus({c, 7}, {3})`, `SymmetricDifference({c, 7}, {3})`, `Counts([c, 3])` and
