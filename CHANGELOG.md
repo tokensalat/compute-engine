@@ -82,6 +82,12 @@
 
 - **`Solve` of a polynomial with repeated factors gives every root.** `7(x-1)^3(x-2)^3(x-3)^3(x-4)^3(x-5)^3(x-6)^3 = 0` gave `null`, and `(x-1)^40(x-2)^40 = 0` gave `null`. The roots are now those of the square-free part of the polynomial, each once.
 
+### Resolved Issues
+
+- **`solve()` gives all the roots of an equation written as a product or a power of factors.**
+  `\pi(x-6)^5 = 0` was not solved and now gives `[6]`; for a real `x`,
+  `(x^2+1)^2(x^2+2) = 0` was not solved and now gives `[]`.
+
 ## 0.239.0 _2026-12-29_
 
 ### Behavior Changes
